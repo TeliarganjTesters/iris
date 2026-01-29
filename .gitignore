@@ -1,0 +1,4 @@
+/planning_docs/
+/venv/
+__pycache__/
+*.pyc
