@@ -1,28 +1,43 @@
-import os
 import uuid
 from pathlib import Path
+from contextlib import asynccontextmanager
 
-import aiofiles
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
+from fastapi.responses import Response
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+
+from database import get_db, init_db
+from models import Image, ImageEmbedding, DetectedObject, MediaFile
+from storage import DatabaseStorage
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Handle startup and shutdown events."""
+    # Startup: Initialize database tables
+    print("Initializing database...")
+    await init_db()
+    print("Database initialized successfully!")
+    yield
+    # Shutdown: Cleanup if needed
+    print("Shutting down...")
+
 
 app = FastAPI(
     title="Iris API",
     description="Image Recognition and Indexing Service",
-    version="0.1.0"
+    version="0.2.0",
+    lifespan=lifespan
 )
-
-# Configuration - Uploads
-UPLOAD_DIR = Path("uploads")
-IMAGE_UPLOAD_DIR = UPLOAD_DIR / "images"
-VIDEO_UPLOAD_DIR = UPLOAD_DIR / "videos"
 
 # Configuration - Images
 ALLOWED_IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 MAX_IMAGE_SIZE = 20 * 1024 * 1024  # 20MB
 
-# Configuration - Videos
+# Configuration - Videos (reduced for DB storage)
 ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv"}
-MAX_VIDEO_SIZE = 500 * 1024 * 1024  # 500MB
+MAX_VIDEO_SIZE = 50 * 1024 * 1024  # 50MB (reduced from 500MB for DB storage)
 
 
 @app.get("/health")
@@ -36,15 +51,28 @@ async def root():
     """Root endpoint with API information."""
     return {
         "name": "Iris API",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "docs": "/docs"
     }
 
 
+@app.get("/db-test")
+async def test_database(db: AsyncSession = Depends(get_db)):
+    """Test database connection."""
+    try:
+        result = await db.execute(select(1))
+        return {"status": "connected", "result": result.scalar()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Database connection failed: {str(e)}")
+
+
 @app.post("/upload/image")
-async def upload_image(file: UploadFile = File(...)):
+async def upload_image(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db)
+):
     """
-    Upload an image file to the server.
+    Upload an image file and store in PostgreSQL database.
     
     Accepts: jpg, jpeg, png, webp, gif
     Max size: 20MB
@@ -67,33 +95,50 @@ async def upload_image(file: UploadFile = File(...)):
             detail=f"File too large. Maximum size: {MAX_IMAGE_SIZE // (1024*1024)}MB"
         )
     
-    # Ensure upload directory exists
-    IMAGE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    # Store file in database using storage abstraction
+    storage = DatabaseStorage(db)
+    media_file_id = await storage.save(
+        content=content,
+        content_type=file.content_type or "application/octet-stream",
+        original_filename=file.filename
+    )
     
-    # Generate unique filename
+    # Generate unique filename for reference
     unique_filename = f"{uuid.uuid4()}{file_ext}"
-    file_path = IMAGE_UPLOAD_DIR / unique_filename
     
-    # Save file
-    async with aiofiles.open(file_path, "wb") as f:
-        await f.write(content)
+    # Create image metadata record
+    image_record = Image(
+        filename=unique_filename,
+        original_filename=file.filename,
+        media_file_id=uuid.UUID(media_file_id),
+        file_size=len(content),
+        mime_type=file.content_type
+    )
+    
+    db.add(image_record)
+    await db.commit()
+    await db.refresh(image_record)
     
     return {
         "message": "Image uploaded successfully",
+        "id": str(image_record.id),
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
-        "path": str(file_path)
+        "media_url": f"/media/{media_file_id}"
     }
 
 
 @app.post("/upload/video")
-async def upload_video(file: UploadFile = File(...)):
+async def upload_video(
+    file: UploadFile = File(...),
+    db: AsyncSession = Depends(get_db)
+):
     """
-    Upload a video file to the server.
+    Upload a video file and store in PostgreSQL database.
     
     Accepts: mp4, mov, avi, mkv, webm, wmv
-    Max size: 500MB
+    Max size: 50MB
     """
     # Validate file extension
     file_ext = Path(file.filename).suffix.lower()
@@ -113,22 +158,110 @@ async def upload_video(file: UploadFile = File(...)):
             detail=f"File too large. Maximum size: {MAX_VIDEO_SIZE // (1024*1024)}MB"
         )
     
-    # Ensure upload directory exists
-    VIDEO_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
-    
-    # Generate unique filename
-    unique_filename = f"{uuid.uuid4()}{file_ext}"
-    file_path = VIDEO_UPLOAD_DIR / unique_filename
-    
-    # Save file
-    async with aiofiles.open(file_path, "wb") as f:
-        await f.write(content)
+    # Store file in database using storage abstraction
+    storage = DatabaseStorage(db)
+    media_file_id = await storage.save(
+        content=content,
+        content_type=file.content_type or "video/mp4",
+        original_filename=file.filename
+    )
     
     return {
         "message": "Video uploaded successfully",
-        "filename": unique_filename,
+        "id": media_file_id,
         "original_filename": file.filename,
         "size_bytes": len(content),
-        "path": str(file_path)
+        "media_url": f"/media/{media_file_id}"
     }
 
+
+@app.get("/media/{media_id}")
+async def get_media(media_id: str, db: AsyncSession = Depends(get_db)):
+    """
+    Retrieve a media file (image or video) by ID.
+    Returns the raw file content with appropriate content type.
+    """
+    storage = DatabaseStorage(db)
+    result = await storage.get(media_id)
+    
+    if result is None:
+        raise HTTPException(status_code=404, detail="Media file not found")
+    
+    content, content_type = result
+    return Response(content=content, media_type=content_type)
+
+
+@app.delete("/media/{media_id}")
+async def delete_media(media_id: str, db: AsyncSession = Depends(get_db)):
+    """Delete a media file by ID."""
+    storage = DatabaseStorage(db)
+    deleted = await storage.delete(media_id)
+    
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Media file not found")
+    
+    return {"message": "Media file deleted successfully", "id": media_id}
+
+
+@app.get("/images")
+async def list_images(
+    skip: int = 0,
+    limit: int = 20,
+    db: AsyncSession = Depends(get_db)
+):
+    """List all uploaded images with pagination."""
+    result = await db.execute(
+        select(Image)
+        .order_by(Image.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+    )
+    images = result.scalars().all()
+    
+    return {
+        "images": [
+            {
+                "id": str(img.id),
+                "filename": img.filename,
+                "original_filename": img.original_filename,
+                "file_size": img.file_size,
+                "media_url": f"/media/{img.media_file_id}" if img.media_file_id else img.storage_url,
+                "created_at": img.created_at.isoformat()
+            }
+            for img in images
+        ],
+        "skip": skip,
+        "limit": limit
+    }
+
+
+@app.get("/images/{image_id}")
+async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db)):
+    """Get details of a specific image by ID."""
+    try:
+        image_uuid = uuid.UUID(image_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid image ID format")
+    
+    result = await db.execute(
+        select(Image).where(Image.id == image_uuid)
+    )
+    image = result.scalar_one_or_none()
+    
+    if not image:
+        raise HTTPException(status_code=404, detail="Image not found")
+    
+    return {
+        "id": str(image.id),
+        "filename": image.filename,
+        "original_filename": image.original_filename,
+        "media_url": f"/media/{image.media_file_id}" if image.media_file_id else image.storage_url,
+        "file_size": image.file_size,
+        "mime_type": image.mime_type,
+        "width": image.width,
+        "height": image.height,
+        "created_at": image.created_at.isoformat(),
+        "updated_at": image.updated_at.isoformat(),
+        "has_embedding": image.embedding is not None,
+        "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0
+    }
