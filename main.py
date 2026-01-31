@@ -8,6 +8,7 @@ import torch
 import clip
 from PIL import Image as PILImage
 from loguru import logger
+from ultralytics import YOLO
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import Response
@@ -36,6 +37,12 @@ async def lifespan(app: FastAPI):
     app.state.device = device
     logger.success(f"CLIP model loaded successfully on {device}!")
     
+    # Load YOLOv8 model
+    logger.info("Loading YOLOv8 model...")
+    yolo_model = YOLO("yolov8n.pt")  # nano model for speed, can use yolov8s/m/l/x for accuracy
+    app.state.yolo_model = yolo_model
+    logger.success("YOLOv8 model loaded successfully!")
+    
     yield
     
     # Shutdown: Cleanup
@@ -44,6 +51,9 @@ async def lifespan(app: FastAPI):
         del app.state.clip_model
         del app.state.clip_preprocess
         logger.info("CLIP model unloaded.")
+    if hasattr(app.state, 'yolo_model'):
+        del app.state.yolo_model
+        logger.info("YOLOv8 model unloaded.")
 
 
 app = FastAPI(
@@ -99,6 +109,8 @@ async def upload_image(
     Accepts: jpg, jpeg, png, webp, gif
     Max size: 20MB
     """
+    logger.info(f"Received image upload request: '{file.filename}'")
+    
     # Validate file extension
     file_ext = Path(file.filename).suffix.lower()
     if file_ext not in ALLOWED_IMAGE_EXTENSIONS:
@@ -183,6 +195,59 @@ async def upload_image(
         logger.warning(f"Failed to generate CLIP embedding: {e}")
         embedding_generated = False
     
+    # Run YOLOv8 object detection
+    detected_objects_count = 0
+    try:
+        yolo_start_time = time.perf_counter()
+        
+        # Get YOLO model from app state
+        yolo_model = app.state.yolo_model
+        
+        # Run inference on the PIL image
+        results = yolo_model(pil_image, verbose=False)
+        
+        # Process detection results
+        for result in results:
+            boxes = result.boxes
+            if boxes is not None:
+                for i in range(len(boxes)):
+                    # Get box coordinates (normalized to 0-1)
+                    box = boxes.xyxyn[i].cpu().numpy()  # x1, y1, x2, y2 normalized
+                    x1, y1, x2, y2 = box
+                    
+                    # Convert to x, y, width, height format
+                    bbox_x = float(x1)
+                    bbox_y = float(y1)
+                    bbox_width = float(x2 - x1)
+                    bbox_height = float(y2 - y1)
+                    
+                    # Get class info
+                    class_id = int(boxes.cls[i].cpu().numpy())
+                    confidence = float(boxes.conf[i].cpu().numpy())
+                    class_name = result.names[class_id]
+                    
+                    # Create detected object record
+                    detected_obj = DetectedObject(
+                        image_id=image_record.id,
+                        class_name=class_name,
+                        class_id=class_id,
+                        confidence=confidence,
+                        bbox_x=bbox_x,
+                        bbox_y=bbox_y,
+                        bbox_width=bbox_width,
+                        bbox_height=bbox_height
+                    )
+                    db.add(detected_obj)
+                    detected_objects_count += 1
+        
+        await db.commit()
+        
+        yolo_elapsed_time = time.perf_counter() - yolo_start_time
+        logger.success(f"YOLOv8 detection completed in {yolo_elapsed_time:.3f}s - found {detected_objects_count} objects in '{file.filename}'")
+        
+    except Exception as e:
+        logger.warning(f"Failed to run YOLOv8 detection: {e}")
+    
     return {
         "message": "Image uploaded successfully",
         "id": str(image_record.id),
@@ -190,7 +255,8 @@ async def upload_image(
         "original_filename": file.filename,
         "size_bytes": len(content),
         "media_url": f"/media/{media_file_id}",
-        "embedding_generated": embedding_generated
+        "embedding_generated": embedding_generated,
+        "detected_objects_count": detected_objects_count
     }
 
 
