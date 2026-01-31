@@ -8,3 +8,4 @@ greenlet>=3.0.0
 python-multipart>=0.0.6
 loguru>=0.7.0
 ultralytics>=8.0.0
+easyocr>=1.7.0

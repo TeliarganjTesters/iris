@@ -9,6 +9,8 @@ import clip
 from PIL import Image as PILImage
 from loguru import logger
 from ultralytics import YOLO
+import easyocr
+import numpy as np
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import Response
@@ -16,7 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 
 from database import get_db, init_db
-from models import Image, ImageEmbedding, DetectedObject, MediaFile
+from models import Image, ImageEmbedding, DetectedObject, MediaFile, ExtractedText
 from storage import DatabaseStorage
 
 
@@ -43,6 +45,12 @@ async def lifespan(app: FastAPI):
     app.state.yolo_model = yolo_model
     logger.success("YOLOv8 model loaded successfully!")
     
+    # Load EasyOCR model
+    logger.info("Loading EasyOCR model...")
+    ocr_reader = easyocr.Reader(['en'], gpu=torch.cuda.is_available())
+    app.state.ocr_reader = ocr_reader
+    logger.success(f"EasyOCR model loaded successfully (GPU: {torch.cuda.is_available()})!")
+    
     yield
     
     # Shutdown: Cleanup
@@ -54,6 +62,9 @@ async def lifespan(app: FastAPI):
     if hasattr(app.state, 'yolo_model'):
         del app.state.yolo_model
         logger.info("YOLOv8 model unloaded.")
+    if hasattr(app.state, 'ocr_reader'):
+        del app.state.ocr_reader
+        logger.info("EasyOCR model unloaded.")
 
 
 app = FastAPI(
@@ -248,6 +259,54 @@ async def upload_image(
     except Exception as e:
         logger.warning(f"Failed to run YOLOv8 detection: {e}")
     
+    # Run EasyOCR text detection
+    extracted_texts_count = 0
+    try:
+        ocr_start_time = time.perf_counter()
+        
+        # Get OCR reader from app state
+        ocr_reader = app.state.ocr_reader
+        
+        # Get image dimensions for normalization
+        img_width, img_height = pil_image.size
+        
+        # Run OCR inference
+        img_array = np.array(pil_image)
+        results = ocr_reader.readtext(img_array)
+        
+        # Process OCR results
+        for (bbox, text, confidence) in results:
+            # bbox is [[x1,y1], [x2,y1], [x2,y2], [x1,y2]]
+            x1, y1 = bbox[0]
+            x2, y2 = bbox[2]
+            
+            # Normalize coordinates to 0-1
+            bbox_x = float(x1) / img_width
+            bbox_y = float(y1) / img_height
+            bbox_width = float(x2 - x1) / img_width
+            bbox_height = float(y2 - y1) / img_height
+            
+            # Create extracted text record
+            extracted_text = ExtractedText(
+                image_id=image_record.id,
+                text=text,
+                confidence=float(confidence),
+                bbox_x=bbox_x,
+                bbox_y=bbox_y,
+                bbox_width=bbox_width,
+                bbox_height=bbox_height
+            )
+            db.add(extracted_text)
+            extracted_texts_count += 1
+        
+        await db.commit()
+        
+        ocr_elapsed_time = time.perf_counter() - ocr_start_time
+        logger.success(f"EasyOCR completed in {ocr_elapsed_time:.3f}s - found {extracted_texts_count} text regions in '{file.filename}'")
+        
+    except Exception as e:
+        logger.warning(f"Failed to run EasyOCR: {e}")
+    
     return {
         "message": "Image uploaded successfully",
         "id": str(image_record.id),
@@ -256,7 +315,8 @@ async def upload_image(
         "size_bytes": len(content),
         "media_url": f"/media/{media_file_id}",
         "embedding_generated": embedding_generated,
-        "detected_objects_count": detected_objects_count
+        "detected_objects_count": detected_objects_count,
+        "extracted_texts_count": extracted_texts_count
     }
 
 
@@ -394,5 +454,6 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db)):
         "created_at": image.created_at.isoformat(),
         "updated_at": image.updated_at.isoformat(),
         "has_embedding": image.embedding is not None,
-        "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0
+        "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0,
+        "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0
     }
