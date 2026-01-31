@@ -1,6 +1,11 @@
 import uuid
+import io
 from pathlib import Path
 from contextlib import asynccontextmanager
+
+import torch
+import clip
+from PIL import Image as PILImage
 
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import Response
@@ -19,9 +24,24 @@ async def lifespan(app: FastAPI):
     print("Initializing database...")
     await init_db()
     print("Database initialized successfully!")
+    
+    # Load CLIP model
+    print("Loading CLIP model...")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model, preprocess = clip.load("ViT-B/32", device=device)
+    app.state.clip_model = model
+    app.state.clip_preprocess = preprocess
+    app.state.device = device
+    print(f"CLIP model loaded successfully on {device}!")
+    
     yield
-    # Shutdown: Cleanup if needed
+    
+    # Shutdown: Cleanup
     print("Shutting down...")
+    if hasattr(app.state, 'clip_model'):
+        del app.state.clip_model
+        del app.state.clip_preprocess
+        print("CLIP model unloaded.")
 
 
 app = FastAPI(
@@ -72,7 +92,7 @@ async def upload_image(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Upload an image file and store in PostgreSQL database.
+    Upload an image file, store in PostgreSQL database, and generate CLIP embeddings.
     
     Accepts: jpg, jpeg, png, webp, gif
     Max size: 20MB
@@ -119,13 +139,51 @@ async def upload_image(
     await db.commit()
     await db.refresh(image_record)
     
+    # Generate CLIP embedding
+    try:
+        # Load image from bytes
+        pil_image = PILImage.open(io.BytesIO(content)).convert("RGB")
+        
+        # Get CLIP model from app state
+        clip_model = app.state.clip_model
+        preprocess = app.state.clip_preprocess
+        device = app.state.device
+        
+        # Preprocess and generate embedding
+        image_tensor = preprocess(pil_image).unsqueeze(0).to(device)
+        
+        with torch.no_grad():
+            image_features = clip_model.encode_image(image_tensor)
+            # Normalize the embedding
+            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
+        
+        # Convert to list of floats for storage
+        embedding_list = image_features.squeeze().cpu().numpy().tolist()
+        
+        # Create and save embedding record
+        embedding_record = ImageEmbedding(
+            image_id=image_record.id,
+            embedding=embedding_list,
+            model_name="ViT-B/32"
+        )
+        
+        db.add(embedding_record)
+        await db.commit()
+        
+        embedding_generated = True
+    except Exception as e:
+        # Log the error but don't fail the upload
+        print(f"Warning: Failed to generate CLIP embedding: {e}")
+        embedding_generated = False
+    
     return {
         "message": "Image uploaded successfully",
         "id": str(image_record.id),
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
-        "media_url": f"/media/{media_file_id}"
+        "media_url": f"/media/{media_file_id}",
+        "embedding_generated": embedding_generated
     }
 
 
