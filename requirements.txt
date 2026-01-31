@@ -6,3 +6,4 @@ sqlalchemy[asyncio]>=2.0.0
 python-dotenv>=1.0.0
 greenlet>=3.0.0
 python-multipart>=0.0.6
+loguru>=0.7.0
