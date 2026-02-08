@@ -16,6 +16,7 @@ from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from database import get_db, init_db
 from models import Image, ImageEmbedding, DetectedObject, MediaFile, ExtractedText
@@ -456,4 +457,142 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db)):
         "has_embedding": image.embedding is not None,
         "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0,
         "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0
+    }
+
+
+@app.get("/search")
+async def search_images(
+    query: str,
+    limit: int = 20,
+    clip_weight: float = 0.5,
+    object_weight: float = 0.3,
+    text_weight: float = 0.2,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Search images using hybrid approach:
+    - CLIP semantic similarity
+    - Exact object name matching (YOLO classes)
+    - Token overlap for OCR text
+    
+    Returns ranked results with individual scores.
+    """
+    search_start = time.perf_counter()
+    logger.info(f"Search query: '{query}'")
+    
+    # Tokenize query for object and text matching
+    query_tokens = set(query.lower().split())
+    
+    # 1. Encode query text using CLIP
+    clip_model = app.state.clip_model
+    device = app.state.device
+    
+    query_text = clip.tokenize([query]).to(device)
+    with torch.no_grad():
+        query_embedding = clip_model.encode_text(query_text)
+        query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
+    query_embedding_np = query_embedding.squeeze().cpu().numpy()
+    
+    # 2. Fetch all images with their embeddings, objects, and texts
+    result = await db.execute(
+        select(Image)
+        .options(
+            selectinload(Image.embedding),
+            selectinload(Image.detected_objects),
+            selectinload(Image.extracted_texts)
+        )
+    )
+    images = result.scalars().all()
+    
+    # Collect scores for each image
+    image_scores = []
+    
+    for image in images:
+        scores = {
+            'clip': 0.0,
+            'object': 0.0,
+            'text': 0.0,
+            'final': 0.0
+        }
+        matched_objects = []
+        matched_texts = []
+        
+        # CLIP similarity score
+        if image.embedding:
+            image_emb = np.array(image.embedding.embedding)
+            # Cosine similarity (embeddings are already normalized)
+            clip_score = float(np.dot(query_embedding_np, image_emb))
+            # Clamp to 0-1 range (cosine can be negative)
+            scores['clip'] = max(0.0, clip_score)
+        
+        # Object matching score
+        if image.detected_objects:
+            max_obj_confidence = 0.0
+            for obj in image.detected_objects:
+                if obj.class_name.lower() in query_tokens:
+                    matched_objects.append(obj.class_name)
+                    max_obj_confidence = max(max_obj_confidence, obj.confidence)
+            scores['object'] = max_obj_confidence
+        
+        # Text matching score (token overlap)
+        if image.extracted_texts:
+            max_text_confidence = 0.0
+            for text_region in image.extracted_texts:
+                extracted_lower = text_region.text.lower()
+                # Check if any query token appears in extracted text
+                for token in query_tokens:
+                    if token in extracted_lower:
+                        if text_region.text not in matched_texts:
+                            matched_texts.append(text_region.text)
+                        max_text_confidence = max(max_text_confidence, text_region.confidence)
+            scores['text'] = max_text_confidence
+        
+        # Compute final weighted score
+        scores['final'] = (
+            clip_weight * scores['clip'] +
+            object_weight * scores['object'] +
+            text_weight * scores['text']
+        )
+        
+        image_scores.append({
+            'image': image,
+            'scores': scores,
+            'matched_objects': matched_objects,
+            'matched_texts': matched_texts
+        })
+    
+    # Sort by final score descending
+    image_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
+    
+    # Take top results
+    top_results = image_scores[:limit]
+    
+    search_elapsed = time.perf_counter() - search_start
+    logger.success(f"Search completed in {search_elapsed*1000:.1f}ms - found {len(top_results)} results for '{query}'")
+    
+    return {
+        "query": query,
+        "results": [
+            {
+                "image_id": str(item['image'].id),
+                "media_url": f"/media/{item['image'].media_file_id}" if item['image'].media_file_id else item['image'].storage_url,
+                "original_filename": item['image'].original_filename,
+                "scores": {
+                    "clip": round(item['scores']['clip'], 4),
+                    "object": round(item['scores']['object'], 4),
+                    "text": round(item['scores']['text'], 4),
+                    "final": round(item['scores']['final'], 4)
+                },
+                "matched_objects": list(set(item['matched_objects'])),
+                "matched_texts": item['matched_texts'][:5]  # Limit text matches shown
+            }
+            for item in top_results
+        ],
+        "total_results": len(top_results),
+        "search_time_ms": round(search_elapsed * 1000, 1),
+        "weights": {
+            "clip": clip_weight,
+            "object": object_weight,
+            "text": text_weight
+        }
     }
