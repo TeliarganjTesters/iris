@@ -244,3 +244,247 @@ class ExtractedText(Base):
     def __repr__(self) -> str:
         return f"<ExtractedText(id={self.id}, text='{self.text[:20]}...', conf={self.confidence:.2f})>"
 
+
+class Video(Base):
+    """
+    Stores metadata for uploaded videos.
+    """
+    __tablename__ = "videos"
+    
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    
+    # Storage reference
+    media_file_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("media_files.id", ondelete="SET NULL"),
+        nullable=True
+    )
+    
+    # Video metadata
+    duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    fps: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    frame_count: Mapped[int] = mapped_column(Integer, default=0)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    
+    # Processing status: 'pending', 'processing', 'completed', 'failed'
+    processing_status: Mapped[str] = mapped_column(String(50), default="pending")
+    processed_frames: Mapped[int] = mapped_column(Integer, default=0)
+    
+    # Timestamps
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow,
+        nullable=False
+    )
+    
+    # Relationship to frames
+    frames: Mapped[List["VideoFrame"]] = relationship(
+        "VideoFrame",
+        back_populates="video",
+        cascade="all, delete-orphan"
+    )
+    
+    def __repr__(self) -> str:
+        return f"<Video(id={self.id}, filename={self.filename}, frames={self.frame_count})>"
+
+
+class VideoFrame(Base):
+    """
+    Stores individual frames extracted from videos.
+    """
+    __tablename__ = "video_frames"
+    
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    video_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("videos.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    
+    frame_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    timestamp_seconds: Mapped[float] = mapped_column(Float, nullable=False)
+    
+    # Frame image stored as JPEG bytes
+    frame_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    
+    # Relationships
+    video: Mapped["Video"] = relationship("Video", back_populates="frames")
+    
+    embedding: Mapped[Optional["FrameEmbedding"]] = relationship(
+        "FrameEmbedding",
+        back_populates="frame",
+        uselist=False,
+        cascade="all, delete-orphan"
+    )
+    
+    detected_objects: Mapped[List["FrameDetectedObject"]] = relationship(
+        "FrameDetectedObject",
+        back_populates="frame",
+        cascade="all, delete-orphan"
+    )
+    
+    extracted_texts: Mapped[List["FrameExtractedText"]] = relationship(
+        "FrameExtractedText",
+        back_populates="frame",
+        cascade="all, delete-orphan"
+    )
+    
+    __table_args__ = (
+        Index("idx_video_frames_video_id", "video_id"),
+        Index("idx_video_frames_timestamp", "video_id", "timestamp_seconds"),
+    )
+    
+    def __repr__(self) -> str:
+        return f"<VideoFrame(id={self.id}, frame={self.frame_number}, ts={self.timestamp_seconds:.2f}s)>"
+
+
+class FrameEmbedding(Base):
+    """
+    Stores CLIP embeddings for video frames.
+    """
+    __tablename__ = "frame_embeddings"
+    
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    frame_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("video_frames.id", ondelete="CASCADE"),
+        unique=True,
+        nullable=False
+    )
+    
+    embedding: Mapped[List[float]] = mapped_column(
+        ARRAY(Float),
+        nullable=False
+    )
+    
+    model_name: Mapped[str] = mapped_column(
+        String(100),
+        default="ViT-B/32",
+        nullable=False
+    )
+    
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    
+    frame: Mapped["VideoFrame"] = relationship("VideoFrame", back_populates="embedding")
+    
+    def __repr__(self) -> str:
+        return f"<FrameEmbedding(id={self.id}, frame_id={self.frame_id})>"
+
+
+class FrameDetectedObject(Base):
+    """
+    Stores objects detected by YOLO in video frames.
+    """
+    __tablename__ = "frame_detected_objects"
+    
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    frame_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("video_frames.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    
+    class_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    class_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    
+    bbox_x: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_width: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_height: Mapped[float] = mapped_column(Float, nullable=False)
+    
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    
+    frame: Mapped["VideoFrame"] = relationship("VideoFrame", back_populates="detected_objects")
+    
+    __table_args__ = (
+        Index("idx_frame_detected_objects_class_name", "class_name"),
+    )
+    
+    def __repr__(self) -> str:
+        return f"<FrameDetectedObject(id={self.id}, class={self.class_name}, conf={self.confidence:.2f})>"
+
+
+class FrameExtractedText(Base):
+    """
+    Stores text extracted by EasyOCR from video frames.
+    """
+    __tablename__ = "frame_extracted_texts"
+    
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4
+    )
+    frame_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("video_frames.id", ondelete="CASCADE"),
+        nullable=False
+    )
+    
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, nullable=False)
+    
+    bbox_x: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_y: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_width: Mapped[float] = mapped_column(Float, nullable=False)
+    bbox_height: Mapped[float] = mapped_column(Float, nullable=False)
+    
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime,
+        default=datetime.utcnow,
+        nullable=False
+    )
+    
+    frame: Mapped["VideoFrame"] = relationship("VideoFrame", back_populates="extracted_texts")
+    
+    __table_args__ = (
+        Index("idx_frame_extracted_texts_frame_id", "frame_id"),
+    )
+    
+    def __repr__(self) -> str:
+        return f"<FrameExtractedText(id={self.id}, text='{self.text[:20]}...', conf={self.confidence:.2f})>"
+
