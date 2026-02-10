@@ -809,6 +809,210 @@ async def search_images(
     }
 
 
+@app.get("/search/videos")
+async def search_videos(
+    query: str,
+    limit: int = 10,
+    clip_weight: float = 0.5,
+    object_weight: float = 0.3,
+    text_weight: float = 0.2,
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Search videos using hybrid approach across all frames:
+    - CLIP semantic similarity (best frame embedding match)
+    - Exact object name matching (YOLO classes across frames)
+    - Token overlap for OCR text (text extracted from frames)
+    
+    Each video is scored by aggregating the best scores from its frames.
+    Returns ranked results with individual scores and best matching frame info.
+    """
+    search_start = time.perf_counter()
+    logger.info(f"Video search query: '{query}'")
+    
+    # Tokenize query for object and text matching
+    query_tokens = set(query.lower().split())
+    
+    # 1. Encode query text using CLIP
+    clip_model = app.state.clip_model
+    device = app.state.device
+    
+    query_text = clip.tokenize([query]).to(device)
+    with torch.no_grad():
+        query_embedding = clip_model.encode_text(query_text)
+        query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
+    query_embedding_np = query_embedding.squeeze().cpu().numpy()
+    
+    # 2. Fetch all videos with their frames and frame-level data
+    result = await db.execute(
+        select(Video)
+        .options(
+            selectinload(Video.frames)
+            .selectinload(VideoFrame.embedding)
+        )
+        .where(Video.processing_status == "completed")
+    )
+    videos = result.scalars().all()
+    
+    # Also load detected objects and extracted texts for each video's frames
+    video_scores = []
+    
+    for video in videos:
+        scores = {
+            'clip': 0.0,
+            'object': 0.0,
+            'text': 0.0,
+            'final': 0.0
+        }
+        best_clip_frame = None
+        best_clip_score = 0.0
+        all_matched_objects = []
+        all_matched_texts = []
+        
+        # Load frame-level detected objects and extracted texts
+        frame_ids = [frame.id for frame in video.frames]
+        
+        if not frame_ids:
+            continue
+        
+        # Fetch detected objects for all frames in this video
+        obj_result = await db.execute(
+            select(FrameDetectedObject)
+            .where(FrameDetectedObject.frame_id.in_(frame_ids))
+        )
+        all_frame_objects = obj_result.scalars().all()
+        
+        # Group objects by frame_id
+        objects_by_frame = {}
+        for obj in all_frame_objects:
+            objects_by_frame.setdefault(obj.frame_id, []).append(obj)
+        
+        # Fetch extracted texts for all frames in this video
+        text_result = await db.execute(
+            select(FrameExtractedText)
+            .where(FrameExtractedText.frame_id.in_(frame_ids))
+        )
+        all_frame_texts = text_result.scalars().all()
+        
+        # Group texts by frame_id
+        texts_by_frame = {}
+        for txt in all_frame_texts:
+            texts_by_frame.setdefault(txt.frame_id, []).append(txt)
+        
+        # Score each frame and take the best per signal
+        for frame in video.frames:
+            # CLIP similarity - find best matching frame
+            if frame.embedding:
+                frame_emb = np.array(frame.embedding.embedding)
+                clip_score = float(np.dot(query_embedding_np, frame_emb))
+                clip_score = max(0.0, clip_score)
+                
+                if clip_score > best_clip_score:
+                    best_clip_score = clip_score
+                    best_clip_frame = frame
+            
+            # Object matching - check objects in this frame
+            frame_objects = objects_by_frame.get(frame.id, [])
+            for obj in frame_objects:
+                if obj.class_name.lower() in query_tokens:
+                    all_matched_objects.append({
+                        "class_name": obj.class_name,
+                        "confidence": obj.confidence,
+                        "frame_number": frame.frame_number,
+                        "timestamp": frame.timestamp_seconds
+                    })
+                    scores['object'] = max(scores['object'], obj.confidence)
+            
+            # Text matching - check extracted text in this frame
+            frame_texts = texts_by_frame.get(frame.id, [])
+            for text_region in frame_texts:
+                extracted_lower = text_region.text.lower()
+                for token in query_tokens:
+                    if token in extracted_lower:
+                        all_matched_texts.append({
+                            "text": text_region.text,
+                            "confidence": text_region.confidence,
+                            "frame_number": frame.frame_number,
+                            "timestamp": frame.timestamp_seconds
+                        })
+                        scores['text'] = max(scores['text'], text_region.confidence)
+        
+        scores['clip'] = best_clip_score
+        
+        # Compute final weighted score
+        scores['final'] = (
+            clip_weight * scores['clip'] +
+            object_weight * scores['object'] +
+            text_weight * scores['text']
+        )
+        
+        # Deduplicate matched objects by class name (keep highest confidence)
+        unique_objects = {}
+        for obj in all_matched_objects:
+            key = obj['class_name']
+            if key not in unique_objects or obj['confidence'] > unique_objects[key]['confidence']:
+                unique_objects[key] = obj
+        
+        # Deduplicate matched texts
+        unique_texts = {}
+        for txt in all_matched_texts:
+            key = txt['text']
+            if key not in unique_texts or txt['confidence'] > unique_texts[key]['confidence']:
+                unique_texts[key] = txt
+        
+        video_scores.append({
+            'video': video,
+            'scores': scores,
+            'best_clip_frame': best_clip_frame,
+            'matched_objects': list(unique_objects.values()),
+            'matched_texts': list(unique_texts.values())
+        })
+    
+    # Sort by final score descending
+    video_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
+    
+    # Take top k results
+    top_results = video_scores[:limit]
+    
+    search_elapsed = time.perf_counter() - search_start
+    logger.success(f"Video search completed in {search_elapsed*1000:.1f}ms - found {len(top_results)} results for '{query}'")
+    
+    return {
+        "query": query,
+        "results": [
+            {
+                "video_id": str(item['video'].id),
+                "original_filename": item['video'].original_filename,
+                "media_url": f"/media/{item['video'].media_file_id}" if item['video'].media_file_id else None,
+                "duration_seconds": round(item['video'].duration_seconds, 2) if item['video'].duration_seconds else None,
+                "frame_count": item['video'].frame_count,
+                "scores": {
+                    "clip": round(item['scores']['clip'], 4),
+                    "object": round(item['scores']['object'], 4),
+                    "text": round(item['scores']['text'], 4),
+                    "final": round(item['scores']['final'], 4)
+                },
+                "best_matching_frame": {
+                    "frame_id": str(item['best_clip_frame'].id),
+                    "frame_number": item['best_clip_frame'].frame_number,
+                    "timestamp_seconds": round(item['best_clip_frame'].timestamp_seconds, 2),
+                    "image_url": f"/videos/{item['video'].id}/frames/{item['best_clip_frame'].id}/image"
+                } if item['best_clip_frame'] else None,
+                "matched_objects": item['matched_objects'][:10],
+                "matched_texts": item['matched_texts'][:5]
+            }
+            for item in top_results
+        ],
+        "total_results": len(top_results),
+        "search_time_ms": round(search_elapsed * 1000, 1),
+        "weights": {
+            "clip": clip_weight,
+            "object": object_weight,
+            "text": text_weight
+        }
+    }
+
+
 @app.get("/videos")
 async def list_videos(
     skip: int = 0,
