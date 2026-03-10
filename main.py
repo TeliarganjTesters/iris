@@ -28,7 +28,7 @@ from models import (
     User
 )
 from storage import DatabaseStorage
-from auth import hash_password, verify_password, create_access_token
+from auth import hash_password, verify_password, create_access_token, get_current_user
 
 
 @asynccontextmanager
@@ -175,7 +175,7 @@ async def health_check():
 
 
 @app.get("/")
-async def root():
+async def root(current_user: dict = Depends(get_current_user)):
     """Root endpoint with API information."""
     return {
         "name": "Iris API",
@@ -185,7 +185,7 @@ async def root():
 
 
 @app.get("/db-test")
-async def test_database(db: AsyncSession = Depends(get_db)):
+async def test_database(db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """Test database connection."""
     try:
         result = await db.execute(select(1))
@@ -197,7 +197,8 @@ async def test_database(db: AsyncSession = Depends(get_db)):
 @app.post("/upload/image")
 async def upload_image(
     file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """
     Upload an image file, store in PostgreSQL database, and generate CLIP embeddings.
@@ -408,7 +409,8 @@ async def upload_image(
 @app.post("/upload/video")
 async def upload_video(
     file: UploadFile = File(...),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """
     Upload a video file, extract frames, and run CLIP/YOLO/OCR on each frame.
@@ -657,7 +659,7 @@ async def upload_video(
 
 
 @app.get("/media/{media_id}")
-async def get_media(media_id: str, db: AsyncSession = Depends(get_db)):
+async def get_media(media_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """
     Retrieve a media file (image or video) by ID.
     Returns the raw file content with appropriate content type.
@@ -673,7 +675,7 @@ async def get_media(media_id: str, db: AsyncSession = Depends(get_db)):
 
 
 @app.delete("/media/{media_id}")
-async def delete_media(media_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_media(media_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """Delete a media file by ID."""
     storage = DatabaseStorage(db)
     deleted = await storage.delete(media_id)
@@ -688,7 +690,8 @@ async def delete_media(media_id: str, db: AsyncSession = Depends(get_db)):
 async def list_images(
     skip: int = 0,
     limit: int = 20,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """List all uploaded images with pagination."""
     result = await db.execute(
@@ -717,7 +720,7 @@ async def list_images(
 
 
 @app.get("/images/{image_id}")
-async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db)):
+async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """Get details of a specific image by ID."""
     try:
         image_uuid = uuid.UUID(image_id)
@@ -725,7 +728,13 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Invalid image ID format")
     
     result = await db.execute(
-        select(Image).where(Image.id == image_uuid)
+        select(Image)
+        .options(
+            selectinload(Image.embedding),
+            selectinload(Image.detected_objects),
+            selectinload(Image.extracted_texts)
+        )
+        .where(Image.id == image_uuid)
     )
     image = result.scalar_one_or_none()
     
@@ -756,7 +765,8 @@ async def search_images(
     clip_weight: float = 0.5,
     object_weight: float = 0.3,
     text_weight: float = 0.2,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """
     Search images using hybrid approach:
@@ -894,7 +904,8 @@ async def search_videos(
     clip_weight: float = 0.5,
     object_weight: float = 0.3,
     text_weight: float = 0.2,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """
     Search videos using hybrid approach across all frames:
@@ -1095,7 +1106,8 @@ async def search_videos(
 async def list_videos(
     skip: int = 0,
     limit: int = 20,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """List all uploaded videos with pagination."""
     result = await db.execute(
@@ -1129,7 +1141,7 @@ async def list_videos(
 
 
 @app.get("/videos/{video_id}")
-async def get_video_details(video_id: str, db: AsyncSession = Depends(get_db)):
+async def get_video_details(video_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
     """Get details of a specific video by ID."""
     try:
         video_uuid = uuid.UUID(video_id)
@@ -1190,7 +1202,8 @@ async def get_video_frames(
     video_id: str,
     skip: int = 0,
     limit: int = 20,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """Get frames of a specific video with their analysis results."""
     try:
@@ -1261,7 +1274,8 @@ async def get_video_frames(
 async def get_frame_image(
     video_id: str,
     frame_id: str,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
 ):
     """Get the raw image of a specific frame."""
     try:
