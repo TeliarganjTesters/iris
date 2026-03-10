@@ -54,6 +54,13 @@ class Image(Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     
+    # Owner of the image
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True
+    )
+    
     # Storage reference - can be DB media_file_id or cloud URL
     media_file_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
@@ -79,6 +86,9 @@ class Image(Base):
         onupdate=datetime.utcnow,
         nullable=False
     )
+    
+    # Relationship to user
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="images")
     
     # Relationship to embeddings
     embedding: Mapped[Optional["ImageEmbedding"]] = relationship(
@@ -259,6 +269,13 @@ class Video(Base):
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     
+    # Owner of the video
+    user_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=True
+    )
+    
     # Storage reference
     media_file_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True),
@@ -291,6 +308,9 @@ class Video(Base):
         onupdate=datetime.utcnow,
         nullable=False
     )
+    
+    # Relationship to user
+    user: Mapped[Optional["User"]] = relationship("User", back_populates="videos")
     
     # Relationship to frames
     frames: Mapped[List["VideoFrame"]] = relationship(
@@ -515,6 +535,10 @@ class User(Base):
         default=datetime.utcnow,
         nullable=False
     )
+
+    # Reverse relationships to owned media
+    images: Mapped[List["Image"]] = relationship("Image", back_populates="user")
+    videos: Mapped[List["Video"]] = relationship("Video", back_populates="user")
 
     __table_args__ = (
         Index("idx_users_username", "username"),

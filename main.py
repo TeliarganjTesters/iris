@@ -241,6 +241,7 @@ async def upload_image(
     image_record = Image(
         filename=unique_filename,
         original_filename=file.filename,
+        user_id=uuid.UUID(current_user["sub"]),
         media_file_id=uuid.UUID(media_file_id),
         file_size=len(content),
         mime_type=file.content_type
@@ -396,6 +397,7 @@ async def upload_image(
     return {
         "message": "Image uploaded successfully",
         "id": str(image_record.id),
+        "user_id": current_user["sub"],
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
@@ -473,6 +475,7 @@ async def upload_video(
         video_record = Video(
             filename=unique_filename,
             original_filename=file.filename,
+            user_id=uuid.UUID(current_user["sub"]),
             media_file_id=uuid.UUID(media_file_id),
             duration_seconds=duration_seconds,
             fps=fps,
@@ -630,6 +633,7 @@ async def upload_video(
         return {
             "message": "Video uploaded and processed successfully",
             "video_id": str(video_record.id),
+            "user_id": current_user["sub"],
             "filename": unique_filename,
             "original_filename": file.filename,
             "size_bytes": len(content),
@@ -693,9 +697,11 @@ async def list_images(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    """List all uploaded images with pagination."""
+    """List all uploaded images for the authenticated user with pagination."""
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Image)
+        .where(Image.user_id == user_uuid)
         .order_by(Image.created_at.desc())
         .offset(skip)
         .limit(limit)
@@ -727,6 +733,7 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), c
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid image ID format")
     
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Image)
         .options(
@@ -734,7 +741,7 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), c
             selectinload(Image.detected_objects),
             selectinload(Image.extracted_texts)
         )
-        .where(Image.id == image_uuid)
+        .where(Image.id == image_uuid, Image.user_id == user_uuid)
     )
     image = result.scalar_one_or_none()
     
@@ -792,7 +799,8 @@ async def search_images(
         query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
     query_embedding_np = query_embedding.squeeze().cpu().numpy()
     
-    # 2. Fetch all images with their embeddings, objects, and texts
+    # 2. Fetch all images for the authenticated user with their embeddings, objects, and texts
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Image)
         .options(
@@ -800,6 +808,7 @@ async def search_images(
             selectinload(Image.detected_objects),
             selectinload(Image.extracted_texts)
         )
+        .where(Image.user_id == user_uuid)
     )
     images = result.scalars().all()
     
@@ -932,14 +941,15 @@ async def search_videos(
         query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
     query_embedding_np = query_embedding.squeeze().cpu().numpy()
     
-    # 2. Fetch all videos with their frames and frame-level data
+    # 2. Fetch all videos for the authenticated user with their frames and frame-level data
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Video)
         .options(
             selectinload(Video.frames)
             .selectinload(VideoFrame.embedding)
         )
-        .where(Video.processing_status == "completed")
+        .where(Video.processing_status == "completed", Video.user_id == user_uuid)
     )
     videos = result.scalars().all()
     
@@ -1109,9 +1119,11 @@ async def list_videos(
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
-    """List all uploaded videos with pagination."""
+    """List all uploaded videos for the authenticated user with pagination."""
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Video)
+        .where(Video.user_id == user_uuid)
         .order_by(Video.created_at.desc())
         .offset(skip)
         .limit(limit)
@@ -1148,10 +1160,11 @@ async def get_video_details(video_id: str, db: AsyncSession = Depends(get_db), c
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid video ID format")
     
+    user_uuid = uuid.UUID(current_user["sub"])
     result = await db.execute(
         select(Video)
         .options(selectinload(Video.frames))
-        .where(Video.id == video_uuid)
+        .where(Video.id == video_uuid, Video.user_id == user_uuid)
     )
     video = result.scalar_one_or_none()
     
@@ -1211,8 +1224,9 @@ async def get_video_frames(
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid video ID format")
     
-    # Check video exists
-    result = await db.execute(select(Video).where(Video.id == video_uuid))
+    # Check video exists and belongs to the authenticated user
+    user_uuid = uuid.UUID(current_user["sub"])
+    result = await db.execute(select(Video).where(Video.id == video_uuid, Video.user_id == user_uuid))
     video = result.scalar_one_or_none()
     if not video:
         raise HTTPException(status_code=404, detail="Video not found")
@@ -1283,6 +1297,12 @@ async def get_frame_image(
         frame_uuid = uuid.UUID(frame_id)
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid ID format")
+    
+    # Verify video belongs to the authenticated user
+    user_uuid = uuid.UUID(current_user["sub"])
+    video_result = await db.execute(select(Video).where(Video.id == video_uuid, Video.user_id == user_uuid))
+    if video_result.scalar_one_or_none() is None:
+        raise HTTPException(status_code=404, detail="Video not found")
     
     result = await db.execute(
         select(VideoFrame)

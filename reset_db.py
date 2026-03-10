@@ -5,7 +5,11 @@ Run with: python reset_db.py
 """
 import asyncio
 from database import engine, Base
-from models import MediaFile, Image, ImageEmbedding, DetectedObject
+from models import (
+    MediaFile, Image, ImageEmbedding, DetectedObject, ExtractedText,
+    Video, VideoFrame, FrameEmbedding, FrameDetectedObject, FrameExtractedText,
+    User
+)
 
 
 async def reset_database():
