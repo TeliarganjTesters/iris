@@ -14,7 +14,8 @@ from ultralytics import YOLO
 import easyocr
 import numpy as np
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
+from pydantic import BaseModel, Field
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
@@ -23,9 +24,11 @@ from sqlalchemy.orm import selectinload
 from database import get_db, init_db
 from models import (
     Image, ImageEmbedding, DetectedObject, MediaFile, ExtractedText,
-    Video, VideoFrame, FrameEmbedding, FrameDetectedObject, FrameExtractedText
+    Video, VideoFrame, FrameEmbedding, FrameDetectedObject, FrameExtractedText,
+    User
 )
 from storage import DatabaseStorage
+from auth import hash_password, verify_password, create_access_token
 
 
 @asynccontextmanager
@@ -89,6 +92,81 @@ ALLOWED_VIDEO_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".wmv"}
 MAX_VIDEO_SIZE = 50 * 1024 * 1024  # 50MB (reduced from 500MB for DB storage)
 FRAME_EXTRACTION_INTERVAL = 1.0  # Extract 1 frame per second
 
+
+# --- Pydantic schemas for auth ---
+class AuthRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=150)
+    password: str = Field(..., min_length=6)
+
+
+# ──────────────────────────────────────────────
+# Auth endpoints
+# ──────────────────────────────────────────────
+
+@app.post("/auth/register", status_code=status.HTTP_201_CREATED)
+async def register_user(body: AuthRequest, db: AsyncSession = Depends(get_db)):
+    """
+    Register a new user.
+
+    - **username**: 3-150 characters, must be unique.
+    - **password**: minimum 6 characters (stored as bcrypt hash).
+    """
+    # Check for duplicate username
+    result = await db.execute(select(User).where(User.username == body.username))
+    if result.scalar_one_or_none() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username already taken"
+        )
+
+    user = User(
+        username=body.username,
+        hashed_password=hash_password(body.password)
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
+
+    logger.success(f"New user registered: '{body.username}'")
+    return {
+        "id": str(user.id),
+        "username": user.username,
+        "message": "User registered successfully"
+    }
+
+
+@app.post("/auth/login")
+async def login_user(body: AuthRequest, db: AsyncSession = Depends(get_db)):
+    """
+    Authenticate a user and return a JWT.
+
+    - On success returns `{ access_token, token_type }` .
+    - On failure returns `401 Unauthorized`.
+    """
+    result = await db.execute(select(User).where(User.username == body.username))
+    user = result.scalar_one_or_none()
+
+    if user is None or not verify_password(body.password, user.hashed_password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid username or password"
+        )
+
+    token = create_access_token({
+        "sub": str(user.id),
+        "username": user.username
+    })
+
+    logger.success(f"User logged in: '{body.username}'")
+    return {
+        "access_token": token,
+        "token_type": "bearer"
+    }
+
+
+# ──────────────────────────────────────────────
+# General endpoints
+# ──────────────────────────────────────────────
 
 @app.get("/health")
 async def health_check():
