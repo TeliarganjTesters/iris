@@ -1,6 +1,6 @@
 import time
+import os
 import uuid
-import io
 import tempfile
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -8,10 +8,7 @@ from contextlib import asynccontextmanager
 import torch
 import clip
 import cv2
-from PIL import Image as PILImage
 from loguru import logger
-from ultralytics import YOLO
-import easyocr
 import numpy as np
 
 from pydantic import BaseModel, Field
@@ -23,12 +20,14 @@ from sqlalchemy.orm import selectinload
 
 from database import get_db, init_db
 from models import (
-    Image, ImageEmbedding, DetectedObject, MediaFile, ExtractedText,
-    Video, VideoFrame, FrameEmbedding, FrameDetectedObject, FrameExtractedText,
+    Image, Video, VideoFrame, FrameEmbedding,
+    FrameDetectedObject, FrameExtractedText,
     User
 )
 from storage import DatabaseStorage
 from auth import hash_password, verify_password, create_access_token, get_current_user
+from tasks.image_tasks import process_image
+from tasks.video_tasks import process_video
 
 
 @asynccontextmanager
@@ -39,7 +38,8 @@ async def lifespan(app: FastAPI):
     await init_db()
     logger.success("Database initialized successfully!")
     
-    # Load CLIP model
+    # Load CLIP model (needed for search query encoding in FastAPI)
+    # YOLO and EasyOCR are loaded by the Celery worker, not here.
     logger.info("Loading CLIP model...")
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model, preprocess = clip.load("ViT-B/32", device=device)
@@ -47,18 +47,6 @@ async def lifespan(app: FastAPI):
     app.state.clip_preprocess = preprocess
     app.state.device = device
     logger.success(f"CLIP model loaded successfully on {device}!")
-    
-    # Load YOLOv8 model
-    logger.info("Loading YOLOv8 model...")
-    yolo_model = YOLO("yolov8n.pt")  # nano model for speed, can use yolov8s/m/l/x for accuracy
-    app.state.yolo_model = yolo_model
-    logger.success("YOLOv8 model loaded successfully!")
-    
-    # Load EasyOCR model
-    logger.info("Loading EasyOCR model...")
-    ocr_reader = easyocr.Reader(['en'], gpu=torch.cuda.is_available())
-    app.state.ocr_reader = ocr_reader
-    logger.success(f"EasyOCR model loaded successfully (GPU: {torch.cuda.is_available()})!")
     
     yield
     
@@ -68,12 +56,6 @@ async def lifespan(app: FastAPI):
         del app.state.clip_model
         del app.state.clip_preprocess
         logger.info("CLIP model unloaded.")
-    if hasattr(app.state, 'yolo_model'):
-        del app.state.yolo_model
-        logger.info("YOLOv8 model unloaded.")
-    if hasattr(app.state, 'ocr_reader'):
-        del app.state.ocr_reader
-        logger.info("EasyOCR model unloaded.")
 
 
 app = FastAPI(
@@ -194,14 +176,17 @@ async def test_database(db: AsyncSession = Depends(get_db), current_user: dict =
         raise HTTPException(status_code=500, detail=f"Database connection failed: {str(e)}")
 
 
-@app.post("/upload/image")
+@app.post("/upload/image", status_code=202)
 async def upload_image(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Upload an image file, store in PostgreSQL database, and generate CLIP embeddings.
+    Upload an image file and enqueue it for ML processing.
+    Returns 202 Accepted immediately; processing happens in the background.
+    
+    Poll GET /images/{id} to check processing_status.
     
     Accepts: jpg, jpeg, png, webp, gif
     Max size: 20MB
@@ -237,191 +222,55 @@ async def upload_image(
     # Generate unique filename for reference
     unique_filename = f"{uuid.uuid4()}{file_ext}"
     
-    # Create image metadata record
+    # Create image metadata record with pending status
     image_record = Image(
         filename=unique_filename,
         original_filename=file.filename,
         user_id=uuid.UUID(current_user["sub"]),
         media_file_id=uuid.UUID(media_file_id),
         file_size=len(content),
-        mime_type=file.content_type
+        mime_type=file.content_type,
+        processing_status="pending",
     )
     
     db.add(image_record)
     await db.commit()
     await db.refresh(image_record)
     
-    # Generate CLIP embedding
-    try:
-        embedding_start_time = time.perf_counter()
-        
-        # Load image from bytes
-        pil_image = PILImage.open(io.BytesIO(content)).convert("RGB")
-        
-        # Get CLIP model from app state
-        clip_model = app.state.clip_model
-        preprocess = app.state.clip_preprocess
-        device = app.state.device
-        
-        # Preprocess and generate embedding
-        image_tensor = preprocess(pil_image).unsqueeze(0).to(device)
-        
-        with torch.no_grad():
-            image_features = clip_model.encode_image(image_tensor)
-            # Normalize the embedding
-            image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-        
-        # Convert to list of floats for storage
-        embedding_list = image_features.squeeze().cpu().numpy().tolist()
-        
-        embedding_elapsed_time = time.perf_counter() - embedding_start_time
-        logger.success(f"CLIP embedding generated in {embedding_elapsed_time:.3f}s for '{file.filename}'")
-        
-        # Create and save embedding record
-        embedding_record = ImageEmbedding(
-            image_id=image_record.id,
-            embedding=embedding_list,
-            model_name="ViT-B/32"
-        )
-        
-        db.add(embedding_record)
-        await db.commit()
-        
-        embedding_generated = True
-    except Exception as e:
-        # Log the error but don't fail the upload
-        logger.warning(f"Failed to generate CLIP embedding: {e}")
-        embedding_generated = False
-    
-    # Run YOLOv8 object detection
-    detected_objects_count = 0
-    try:
-        yolo_start_time = time.perf_counter()
-        
-        # Get YOLO model from app state
-        yolo_model = app.state.yolo_model
-        
-        # Run inference on the PIL image
-        results = yolo_model(pil_image, verbose=False)
-        
-        # Process detection results
-        for result in results:
-            boxes = result.boxes
-            if boxes is not None:
-                for i in range(len(boxes)):
-                    # Get box coordinates (normalized to 0-1)
-                    box = boxes.xyxyn[i].cpu().numpy()  # x1, y1, x2, y2 normalized
-                    x1, y1, x2, y2 = box
-                    
-                    # Convert to x, y, width, height format
-                    bbox_x = float(x1)
-                    bbox_y = float(y1)
-                    bbox_width = float(x2 - x1)
-                    bbox_height = float(y2 - y1)
-                    
-                    # Get class info
-                    class_id = int(boxes.cls[i].cpu().numpy())
-                    confidence = float(boxes.conf[i].cpu().numpy())
-                    class_name = result.names[class_id]
-                    
-                    # Create detected object record
-                    detected_obj = DetectedObject(
-                        image_id=image_record.id,
-                        class_name=class_name,
-                        class_id=class_id,
-                        confidence=confidence,
-                        bbox_x=bbox_x,
-                        bbox_y=bbox_y,
-                        bbox_width=bbox_width,
-                        bbox_height=bbox_height
-                    )
-                    db.add(detected_obj)
-                    detected_objects_count += 1
-        
-        await db.commit()
-        
-        yolo_elapsed_time = time.perf_counter() - yolo_start_time
-        logger.success(f"YOLOv8 detection completed in {yolo_elapsed_time:.3f}s - found {detected_objects_count} objects in '{file.filename}'")
-        
-    except Exception as e:
-        logger.warning(f"Failed to run YOLOv8 detection: {e}")
-    
-    # Run EasyOCR text detection
-    extracted_texts_count = 0
-    try:
-        ocr_start_time = time.perf_counter()
-        
-        # Get OCR reader from app state
-        ocr_reader = app.state.ocr_reader
-        
-        # Get image dimensions for normalization
-        img_width, img_height = pil_image.size
-        
-        # Run OCR inference
-        img_array = np.array(pil_image)
-        results = ocr_reader.readtext(img_array)
-        
-        # Process OCR results
-        for (bbox, text, confidence) in results:
-            # bbox is [[x1,y1], [x2,y1], [x2,y2], [x1,y2]]
-            x1, y1 = bbox[0]
-            x2, y2 = bbox[2]
-            
-            # Normalize coordinates to 0-1
-            bbox_x = float(x1) / img_width
-            bbox_y = float(y1) / img_height
-            bbox_width = float(x2 - x1) / img_width
-            bbox_height = float(y2 - y1) / img_height
-            
-            # Create extracted text record
-            extracted_text = ExtractedText(
-                image_id=image_record.id,
-                text=text,
-                confidence=float(confidence),
-                bbox_x=bbox_x,
-                bbox_y=bbox_y,
-                bbox_width=bbox_width,
-                bbox_height=bbox_height
-            )
-            db.add(extracted_text)
-            extracted_texts_count += 1
-        
-        await db.commit()
-        
-        ocr_elapsed_time = time.perf_counter() - ocr_start_time
-        logger.success(f"EasyOCR completed in {ocr_elapsed_time:.3f}s - found {extracted_texts_count} text regions in '{file.filename}'")
-        
-    except Exception as e:
-        logger.warning(f"Failed to run EasyOCR: {e}")
+    # Enqueue background ML processing
+    process_image.delay(str(image_record.id))
+    logger.info(f"Image '{file.filename}' enqueued for processing (id={image_record.id})")
     
     return {
-        "message": "Image uploaded successfully",
+        "message": "Image uploaded, processing started",
         "id": str(image_record.id),
         "user_id": current_user["sub"],
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
         "media_url": f"/media/{media_file_id}",
-        "embedding_generated": embedding_generated,
-        "detected_objects_count": detected_objects_count,
-        "extracted_texts_count": extracted_texts_count
+        "processing_status": "pending",
+        "status_url": f"/images/{image_record.id}",
     }
 
 
-@app.post("/upload/video")
+@app.post("/upload/video", status_code=202)
 async def upload_video(
     file: UploadFile = File(...),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
     """
-    Upload a video file, extract frames, and run CLIP/YOLO/OCR on each frame.
+    Upload a video file and enqueue it for background processing.
+    Returns 202 Accepted immediately; frame extraction + ML processing
+    happens in a Celery worker.
+    
+    Poll GET /videos/{id} to check processing_status.
     
     Accepts: mp4, mov, avi, mkv, webm, wmv
     Max size: 50MB
     """
     logger.info(f"Received video upload request: '{file.filename}'")
-    total_start_time = time.perf_counter()
     
     # Validate file extension
     file_ext = Path(file.filename).suffix.lower()
@@ -452,214 +301,65 @@ async def upload_video(
     # Generate unique filename for reference
     unique_filename = f"{uuid.uuid4()}{file_ext}"
     
-    # Write video to temp file for OpenCV processing
-    with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp_file:
-        tmp_file.write(content)
-        tmp_path = tmp_file.name
-    
+    # Extract basic video metadata using OpenCV (quick, no ML)
+    tmp_path = None
     try:
-        # Extract video metadata using OpenCV
+        with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp_file:
+            tmp_file.write(content)
+            tmp_path = tmp_file.name
+
         cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
             raise HTTPException(status_code=400, detail="Could not open video file")
-        
+
         fps = cap.get(cv2.CAP_PROP_FPS)
         frame_count_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         duration_seconds = frame_count_total / fps if fps > 0 else 0
-        
-        logger.info(f"Video metadata: {width}x{height}, {fps:.2f}fps, {duration_seconds:.2f}s, {frame_count_total} total frames")
-        
-        # Create video record
-        video_record = Video(
-            filename=unique_filename,
-            original_filename=file.filename,
-            user_id=uuid.UUID(current_user["sub"]),
-            media_file_id=uuid.UUID(media_file_id),
-            duration_seconds=duration_seconds,
-            fps=fps,
-            width=width,
-            height=height,
-            frame_count=0,  # Will update after extraction
-            file_size=len(content),
-            mime_type=file.content_type,
-            processing_status="processing"
-        )
-        
-        db.add(video_record)
-        await db.commit()
-        await db.refresh(video_record)
-        
-        # Calculate frame extraction interval
-        frames_to_skip = int(fps * FRAME_EXTRACTION_INTERVAL) if fps > 0 else 1
-        frames_to_skip = max(1, frames_to_skip)  # At least 1 frame interval
-        
-        # Get ML models from app state
-        clip_model = app.state.clip_model
-        preprocess = app.state.clip_preprocess
-        device = app.state.device
-        yolo_model = app.state.yolo_model
-        ocr_reader = app.state.ocr_reader
-        
-        extracted_frame_count = 0
-        total_objects_detected = 0
-        total_texts_extracted = 0
-        frame_number = 0
-        
-        while True:
-            ret, frame = cap.read()
-            if not ret:
-                break
-            
-            # Only process frames at the specified interval
-            if frame_number % frames_to_skip == 0:
-                timestamp_seconds = frame_number / fps if fps > 0 else 0
-                
-                # Convert BGR to RGB
-                frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                pil_image = PILImage.fromarray(frame_rgb)
-                
-                # Encode frame as JPEG
-                img_byte_arr = io.BytesIO()
-                pil_image.save(img_byte_arr, format='JPEG', quality=85)
-                frame_data = img_byte_arr.getvalue()
-                
-                # Create frame record
-                frame_record = VideoFrame(
-                    video_id=video_record.id,
-                    frame_number=extracted_frame_count,
-                    timestamp_seconds=timestamp_seconds,
-                    frame_data=frame_data,
-                    width=width,
-                    height=height
-                )
-                db.add(frame_record)
-                await db.flush()  # Get frame ID without committing
-                
-                # 1. Generate CLIP embedding
-                try:
-                    image_tensor = preprocess(pil_image).unsqueeze(0).to(device)
-                    with torch.no_grad():
-                        image_features = clip_model.encode_image(image_tensor)
-                        image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-                    embedding_list = image_features.squeeze().cpu().numpy().tolist()
-                    
-                    embedding_record = FrameEmbedding(
-                        frame_id=frame_record.id,
-                        embedding=embedding_list,
-                        model_name="ViT-B/32"
-                    )
-                    db.add(embedding_record)
-                except Exception as e:
-                    logger.warning(f"Failed to generate CLIP embedding for frame {extracted_frame_count}: {e}")
-                
-                # 2. Run YOLOv8 object detection
-                try:
-                    results = yolo_model(pil_image, verbose=False)
-                    for result in results:
-                        boxes = result.boxes
-                        if boxes is not None:
-                            for i in range(len(boxes)):
-                                box = boxes.xyxyn[i].cpu().numpy()
-                                x1, y1, x2, y2 = box
-                                
-                                class_id = int(boxes.cls[i].cpu().numpy())
-                                confidence = float(boxes.conf[i].cpu().numpy())
-                                class_name = result.names[class_id]
-                                
-                                detected_obj = FrameDetectedObject(
-                                    frame_id=frame_record.id,
-                                    class_name=class_name,
-                                    class_id=class_id,
-                                    confidence=confidence,
-                                    bbox_x=float(x1),
-                                    bbox_y=float(y1),
-                                    bbox_width=float(x2 - x1),
-                                    bbox_height=float(y2 - y1)
-                                )
-                                db.add(detected_obj)
-                                total_objects_detected += 1
-                except Exception as e:
-                    logger.warning(f"Failed to run YOLO for frame {extracted_frame_count}: {e}")
-                
-                # 3. Run EasyOCR text extraction
-                try:
-                    img_array = np.array(pil_image)
-                    ocr_results = ocr_reader.readtext(img_array)
-                    
-                    for (bbox, text, confidence) in ocr_results:
-                        x1, y1 = bbox[0]
-                        x2, y2 = bbox[2]
-                        
-                        extracted_text = FrameExtractedText(
-                            frame_id=frame_record.id,
-                            text=text,
-                            confidence=float(confidence),
-                            bbox_x=float(x1) / width,
-                            bbox_y=float(y1) / height,
-                            bbox_width=float(x2 - x1) / width,
-                            bbox_height=float(y2 - y1) / height
-                        )
-                        db.add(extracted_text)
-                        total_texts_extracted += 1
-                except Exception as e:
-                    logger.warning(f"Failed to run OCR for frame {extracted_frame_count}: {e}")
-                
-                extracted_frame_count += 1
-                
-                # Update progress every 10 frames
-                if extracted_frame_count % 10 == 0:
-                    video_record.processed_frames = extracted_frame_count
-                    await db.commit()
-                    logger.info(f"Processed {extracted_frame_count} frames...")
-            
-            frame_number += 1
-        
         cap.release()
-        
-        # Update final video record
-        video_record.frame_count = extracted_frame_count
-        video_record.processed_frames = extracted_frame_count
-        video_record.processing_status = "completed"
-        await db.commit()
-        
-        total_elapsed = time.perf_counter() - total_start_time
-        logger.success(
-            f"Video processing completed in {total_elapsed:.2f}s - "
-            f"{extracted_frame_count} frames, {total_objects_detected} objects, {total_texts_extracted} texts"
-        )
-        
-        return {
-            "message": "Video uploaded and processed successfully",
-            "video_id": str(video_record.id),
-            "user_id": current_user["sub"],
-            "filename": unique_filename,
-            "original_filename": file.filename,
-            "size_bytes": len(content),
-            "media_url": f"/media/{media_file_id}",
-            "duration_seconds": round(duration_seconds, 2),
-            "fps": round(fps, 2),
-            "dimensions": {"width": width, "height": height},
-            "frame_count": extracted_frame_count,
-            "total_objects_detected": total_objects_detected,
-            "total_texts_extracted": total_texts_extracted,
-            "processing_time_seconds": round(total_elapsed, 2)
-        }
-        
-    except Exception as e:
-        # Update video status on failure
-        if 'video_record' in locals():
-            video_record.processing_status = "failed"
-            await db.commit()
-        logger.error(f"Video processing failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Video processing failed: {str(e)}")
-    
     finally:
-        # Clean up temp file
-        import os
-        if os.path.exists(tmp_path):
+        if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
+
+    # Create video record with pending status
+    video_record = Video(
+        filename=unique_filename,
+        original_filename=file.filename,
+        user_id=uuid.UUID(current_user["sub"]),
+        media_file_id=uuid.UUID(media_file_id),
+        duration_seconds=duration_seconds,
+        fps=fps,
+        width=width,
+        height=height,
+        frame_count=0,
+        file_size=len(content),
+        mime_type=file.content_type,
+        processing_status="pending",
+    )
+    
+    db.add(video_record)
+    await db.commit()
+    await db.refresh(video_record)
+    
+    # Enqueue background frame extraction + ML processing
+    process_video.delay(str(video_record.id))
+    logger.info(f"Video '{file.filename}' enqueued for processing (id={video_record.id})")
+    
+    return {
+        "message": "Video uploaded, processing started",
+        "video_id": str(video_record.id),
+        "user_id": current_user["sub"],
+        "filename": unique_filename,
+        "original_filename": file.filename,
+        "size_bytes": len(content),
+        "media_url": f"/media/{media_file_id}",
+        "duration_seconds": round(duration_seconds, 2),
+        "fps": round(fps, 2),
+        "dimensions": {"width": width, "height": height},
+        "processing_status": "pending",
+        "status_url": f"/videos/{video_record.id}",
+    }
 
 
 @app.get("/media/{media_id}")
@@ -716,6 +416,7 @@ async def list_images(
                 "original_filename": img.original_filename,
                 "file_size": img.file_size,
                 "media_url": f"/media/{img.media_file_id}" if img.media_file_id else img.storage_url,
+                "processing_status": img.processing_status,
                 "created_at": img.created_at.isoformat()
             }
             for img in images
@@ -759,6 +460,7 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), c
         "height": image.height,
         "created_at": image.created_at.isoformat(),
         "updated_at": image.updated_at.isoformat(),
+        "processing_status": image.processing_status,
         "has_embedding": image.embedding is not None,
         "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0,
         "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0
