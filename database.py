@@ -4,33 +4,43 @@ Uses async SQLAlchemy with asyncpg driver for PostgreSQL.
 """
 import os
 from dotenv import load_dotenv
+from sqlalchemy import create_engine
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 load_dotenv()
 
-# Get connection string and convert to async format
-DATABASE_URL = os.getenv("CONN_STR", "").replace(
-    "postgresql://", "postgresql+asyncpg://"
-)
+# Raw connection string from env
+_CONN_STR = os.getenv("CONN_STR", "")
 
-if not DATABASE_URL:
+if not _CONN_STR:
     raise ValueError("CONN_STR environment variable is not set")
 
-# Create async engine
+# --- Async engine (for FastAPI) ---
+DATABASE_URL = _CONN_STR.replace("postgresql://", "postgresql+asyncpg://")
+
 engine = create_async_engine(
     DATABASE_URL,
-    echo=False,  # Set to False in production
+    echo=False,
     pool_size=5,
     max_overflow=10
 )
 
-# Create session factory
 async_session = async_sessionmaker(
     engine,
     class_=AsyncSession,
     expire_on_commit=False
 )
+
+# --- Sync engine (for Celery workers) ---
+sync_engine = create_engine(
+    _CONN_STR,
+    echo=False,
+    pool_size=5,
+    max_overflow=10
+)
+
+SyncSession = sessionmaker(bind=sync_engine)
 
 
 class Base(DeclarativeBase):

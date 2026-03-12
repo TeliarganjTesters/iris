@@ -74,6 +74,9 @@ class Image(Base):
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     
+    # Processing status: 'pending', 'processing', 'completed', 'failed'
+    processing_status: Mapped[str] = mapped_column(String(50), default="pending")
+    
     # Timestamps
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
