@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from database import get_db, init_db
@@ -494,23 +494,62 @@ async def search_images(
     # 1. Encode query text using CLIP
     clip_model = app.state.clip_model
     device = app.state.device
+    user_uuid = uuid.UUID(current_user["sub"])
     
     query_text = clip.tokenize([query]).to(device)
     with torch.no_grad():
         query_embedding = clip_model.encode_text(query_text)
         query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
-    query_embedding_np = query_embedding.squeeze().cpu().numpy()
+    query_embedding_list = query_embedding.squeeze().cpu().numpy().tolist()
     
-    # 2. Fetch all images for the authenticated user with their embeddings, objects, and texts
-    user_uuid = uuid.UUID(current_user["sub"])
+    # 2. Vector search via pgvector function
+    # We ask for a larger limit from vector search to allow re-ranking by objects/text
+    vector_search_limit = max(50, limit * 2) 
+    
+    rpc_query = text("""
+        SELECT image_id, image_filename, image_url, similarity
+        FROM match_images(
+            CAST(:embedding AS vector),
+            :threshold,
+            :match_limit,
+            :user_id
+        )
+    """)
+    
+    pg_result = await db.execute(
+        rpc_query,
+        {
+            "embedding": str(query_embedding_list),
+            "threshold": 0.1,  # Minimum cosine similarity
+            "match_limit": vector_search_limit,
+            "user_id": user_uuid
+        }
+    )
+    
+    vector_matches = pg_result.mappings().all()
+    
+    if not vector_matches:
+        search_elapsed = time.perf_counter() - search_start
+        return {
+            "query": query,
+            "results": [],
+            "total_results": 0,
+            "search_time_ms": round(search_elapsed * 1000, 1),
+            "weights": {"clip": clip_weight, "object": object_weight, "text": text_weight}
+        }
+        
+    # Map similarity scores
+    top_image_ids = [row["image_id"] for row in vector_matches]
+    clip_scores = {row["image_id"]: row["similarity"] for row in vector_matches}
+    
+    # 3. Fetch full images with metadata for the top vector matches
     result = await db.execute(
         select(Image)
         .options(
-            selectinload(Image.embedding),
             selectinload(Image.detected_objects),
             selectinload(Image.extracted_texts)
         )
-        .where(Image.user_id == user_uuid)
+        .where(Image.id.in_(top_image_ids))
     )
     images = result.scalars().all()
     
@@ -519,21 +558,13 @@ async def search_images(
     
     for image in images:
         scores = {
-            'clip': 0.0,
+            'clip': clip_scores.get(image.id, 0.0), # Extracted from pgvector
             'object': 0.0,
             'text': 0.0,
             'final': 0.0
         }
         matched_objects = []
         matched_texts = []
-        
-        # CLIP similarity score
-        if image.embedding:
-            image_emb = np.array(image.embedding.embedding)
-            # Cosine similarity (embeddings are already normalized)
-            clip_score = float(np.dot(query_embedding_np, image_emb))
-            # Clamp to 0-1 range (cosine can be negative)
-            scores['clip'] = max(0.0, clip_score)
         
         # Object matching score
         if image.detected_objects:
@@ -620,7 +651,7 @@ async def search_videos(
 ):
     """
     Search videos using hybrid approach across all frames:
-    - CLIP semantic similarity (best frame embedding match)
+    - CLIP semantic similarity (via pgvector on frames)
     - Exact object name matching (YOLO classes across frames)
     - Token overlap for OCR text (text extracted from frames)
     
@@ -630,115 +661,157 @@ async def search_videos(
     search_start = time.perf_counter()
     logger.info(f"Video search query: '{query}'")
     
-    # Tokenize query for object and text matching
     query_tokens = set(query.lower().split())
-    
-    # 1. Encode query text using CLIP
     clip_model = app.state.clip_model
     device = app.state.device
+    user_uuid = uuid.UUID(current_user["sub"])
     
+    # 1. Encode query text using CLIP
     query_text = clip.tokenize([query]).to(device)
     with torch.no_grad():
         query_embedding = clip_model.encode_text(query_text)
         query_embedding = query_embedding / query_embedding.norm(dim=-1, keepdim=True)
-    query_embedding_np = query_embedding.squeeze().cpu().numpy()
+    query_embedding_list = query_embedding.squeeze().cpu().numpy().tolist()
     
-    # 2. Fetch all videos for the authenticated user with their frames and frame-level data
-    user_uuid = uuid.UUID(current_user["sub"])
-    result = await db.execute(
+    # 2. Vector search on frames via pgvector
+    # Reusing the logic from image search but adapting for frames
+    vector_search_limit = max(100, limit * 5) # Need more frames to get enough unique videos
+    
+    rpc_query = text("""
+        SELECT 
+            f.video_id,
+            f.id as frame_id,
+            v.original_filename as video_filename,
+            v.media_file_id,
+            1 - (e.embedding <=> CAST(:embedding AS vector)) as similarity
+        FROM frame_embeddings e
+        JOIN video_frames f ON e.frame_id = f.id
+        JOIN videos v ON f.video_id = v.id
+        WHERE v.user_id = :user_id
+          AND v.processing_status = 'completed'
+          AND 1 - (e.embedding <=> CAST(:embedding AS vector)) > :threshold
+        ORDER BY e.embedding <=> CAST(:embedding AS vector)
+        LIMIT :match_limit
+    """)
+    
+    pg_result = await db.execute(
+        rpc_query,
+        {
+            "embedding": str(query_embedding_list),
+            "threshold": 0.1,  # Minimum cosine similarity
+            "match_limit": vector_search_limit,
+            "user_id": user_uuid
+        }
+    )
+    
+    vector_matches = pg_result.mappings().all()
+    
+    if not vector_matches:
+        search_elapsed = time.perf_counter() - search_start
+        return {
+            "query": query,
+            "results": [],
+            "total_results": 0,
+            "search_time_ms": round(search_elapsed * 1000, 1),
+            "weights": {"clip": clip_weight, "object": object_weight, "text": text_weight}
+        }
+    
+    # Group results by video and find the best frame per video
+    video_best_frames = {}
+    video_ids = set()
+    
+    for row in vector_matches:
+        vid_id = row["video_id"]
+        video_ids.add(vid_id)
+        
+        # Only keep the best matching frame per video for the base CLIP score
+        if vid_id not in video_best_frames or row['similarity'] > video_best_frames[vid_id]['similarity']:
+            video_best_frames[vid_id] = {
+                'frame_id': row['frame_id'],
+                'similarity': row['similarity'],
+                'video_filename': row['video_filename'],
+                'media_file_id': row['media_file_id']
+            }
+            
+    # 3. Fetch matched videos with their full data for re-ranking
+    videos_query = await db.execute(
         select(Video)
         .options(
             selectinload(Video.frames)
-            .selectinload(VideoFrame.embedding)
         )
-        .where(Video.processing_status == "completed", Video.user_id == user_uuid)
+        .where(Video.id.in_(list(video_ids)))
     )
-    videos = result.scalars().all()
+    videos = videos_query.scalars().all()
     
-    # Also load detected objects and extracted texts for each video's frames
     video_scores = []
     
     for video in videos:
         scores = {
-            'clip': 0.0,
+            'clip': video_best_frames[video.id]['similarity'],
             'object': 0.0,
             'text': 0.0,
             'final': 0.0
         }
-        best_clip_frame = None
-        best_clip_score = 0.0
+        best_clip_frame_id = video_best_frames[video.id]['frame_id']
+        best_clip_frame = next((f for f in video.frames if f.id == best_clip_frame_id), None)
+        
         all_matched_objects = []
         all_matched_texts = []
         
         # Load frame-level detected objects and extracted texts
         frame_ids = [frame.id for frame in video.frames]
         
-        if not frame_ids:
-            continue
-        
-        # Fetch detected objects for all frames in this video
-        obj_result = await db.execute(
-            select(FrameDetectedObject)
-            .where(FrameDetectedObject.frame_id.in_(frame_ids))
-        )
-        all_frame_objects = obj_result.scalars().all()
-        
-        # Group objects by frame_id
-        objects_by_frame = {}
-        for obj in all_frame_objects:
-            objects_by_frame.setdefault(obj.frame_id, []).append(obj)
-        
-        # Fetch extracted texts for all frames in this video
-        text_result = await db.execute(
-            select(FrameExtractedText)
-            .where(FrameExtractedText.frame_id.in_(frame_ids))
-        )
-        all_frame_texts = text_result.scalars().all()
-        
-        # Group texts by frame_id
-        texts_by_frame = {}
-        for txt in all_frame_texts:
-            texts_by_frame.setdefault(txt.frame_id, []).append(txt)
-        
-        # Score each frame and take the best per signal
-        for frame in video.frames:
-            # CLIP similarity - find best matching frame
-            if frame.embedding:
-                frame_emb = np.array(frame.embedding.embedding)
-                clip_score = float(np.dot(query_embedding_np, frame_emb))
-                clip_score = max(0.0, clip_score)
+        if frame_ids:
+            # Fetch detected objects for all frames in this video
+            obj_result = await db.execute(
+                select(FrameDetectedObject)
+                .where(FrameDetectedObject.frame_id.in_(frame_ids))
+            )
+            all_frame_objects = obj_result.scalars().all()
+            
+            # Fetch extracted texts for all frames in this video
+            text_result = await db.execute(
+                select(FrameExtractedText)
+                .where(FrameExtractedText.frame_id.in_(frame_ids))
+            )
+            all_frame_texts = text_result.scalars().all()
+            
+            # Group by frame for efficient scoring
+            objects_by_frame = {}
+            for obj in all_frame_objects:
+                objects_by_frame.setdefault(obj.frame_id, []).append(obj)
                 
-                if clip_score > best_clip_score:
-                    best_clip_score = clip_score
-                    best_clip_frame = frame
-            
-            # Object matching - check objects in this frame
-            frame_objects = objects_by_frame.get(frame.id, [])
-            for obj in frame_objects:
-                if obj.class_name.lower() in query_tokens:
-                    all_matched_objects.append({
-                        "class_name": obj.class_name,
-                        "confidence": obj.confidence,
-                        "frame_number": frame.frame_number,
-                        "timestamp": frame.timestamp_seconds
-                    })
-                    scores['object'] = max(scores['object'], obj.confidence)
-            
-            # Text matching - check extracted text in this frame
-            frame_texts = texts_by_frame.get(frame.id, [])
-            for text_region in frame_texts:
-                extracted_lower = text_region.text.lower()
-                for token in query_tokens:
-                    if token in extracted_lower:
-                        all_matched_texts.append({
-                            "text": text_region.text,
-                            "confidence": text_region.confidence,
+            texts_by_frame = {}
+            for txt in all_frame_texts:
+                texts_by_frame.setdefault(txt.frame_id, []).append(txt)
+                
+            # Score each frame
+            for frame in video.frames:
+                # Object matching
+                frame_objects = objects_by_frame.get(frame.id, [])
+                for obj in frame_objects:
+                    if obj.class_name.lower() in query_tokens:
+                        all_matched_objects.append({
+                            "class_name": obj.class_name,
+                            "confidence": obj.confidence,
                             "frame_number": frame.frame_number,
                             "timestamp": frame.timestamp_seconds
                         })
-                        scores['text'] = max(scores['text'], text_region.confidence)
-        
-        scores['clip'] = best_clip_score
+                        scores['object'] = max(scores['object'], obj.confidence)
+                
+                # Text matching
+                frame_texts = texts_by_frame.get(frame.id, [])
+                for text_region in frame_texts:
+                    extracted_lower = text_region.text.lower()
+                    for token in query_tokens:
+                        if token in extracted_lower:
+                            all_matched_texts.append({
+                                "text": text_region.text,
+                                "confidence": text_region.confidence,
+                                "frame_number": frame.frame_number,
+                                "timestamp": frame.timestamp_seconds
+                            })
+                            scores['text'] = max(scores['text'], text_region.confidence)
         
         # Compute final weighted score
         scores['final'] = (

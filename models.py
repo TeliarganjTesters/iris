@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import UUID, ARRAY
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+from pgvector.sqlalchemy import Vector
 
 
 class MediaFile(Base):
@@ -139,9 +140,9 @@ class ImageEmbedding(Base):
     )
     
     # CLIP embedding vector (typically 512 or 768 dimensions)
-    # Stored as array of floats
+    # Stored as pgvector Vector type
     embedding: Mapped[List[float]] = mapped_column(
-        ARRAY(Float),
+        Vector(512),
         nullable=False
     )
     
@@ -407,7 +408,7 @@ class FrameEmbedding(Base):
     )
     
     embedding: Mapped[List[float]] = mapped_column(
-        ARRAY(Float),
+        Vector(512),
         nullable=False
     )
     
