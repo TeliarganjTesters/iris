@@ -21,7 +21,7 @@ from models import (
     FrameDetectedObject, FrameExtractedText,
 )
 from tasks.ml_models import get_models
-from tasks.sync_storage import get_media_bytes
+from tasks.sync_storage import get_media_bytes, sync_save_bytes
 
 # Must match the constant in main.py
 FRAME_EXTRACTION_INTERVAL = 1.0  # 1 frame per second
@@ -56,7 +56,8 @@ def process_video(self, video_id: str):
         db.commit()
 
         # Load raw bytes
-        media_result = get_media_bytes(db, str(video_record.media_file_id))
+        identifier = video_record.storage_url or str(video_record.media_file_id)
+        media_result = get_media_bytes(db, identifier)
         if media_result is None:
             raise ValueError(f"Media file not found for video {video_id}")
 
@@ -107,13 +108,20 @@ def process_video(self, video_id: str):
                 img_byte_arr = io.BytesIO()
                 pil_image.save(img_byte_arr, format="JPEG", quality=85)
                 frame_data = img_byte_arr.getvalue()
+                
+                # Upload frame to B2 storage
+                frame_storage_key = sync_save_bytes(
+                    content=frame_data,
+                    content_type="image/jpeg",
+                    original_filename=f"frame_{frame_number}.jpg"
+                )
 
                 # Create frame record
                 frame_record = VideoFrame(
                     video_id=video_record.id,
                     frame_number=extracted_frame_count,
                     timestamp_seconds=timestamp_seconds,
-                    frame_data=frame_data,
+                    storage_key=frame_storage_key,
                     width=width,
                     height=height,
                 )

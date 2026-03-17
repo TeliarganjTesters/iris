@@ -26,7 +26,7 @@ class MediaFile(Base):
         primary_key=True,
         default=uuid.uuid4
     )
-    data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(500), nullable=False)
     content_type: Mapped[str] = mapped_column(String(100), nullable=False)
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -286,6 +286,7 @@ class Video(Base):
         ForeignKey("media_files.id", ondelete="SET NULL"),
         nullable=True
     )
+    storage_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
     
     # Video metadata
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
@@ -347,8 +348,8 @@ class VideoFrame(Base):
     frame_number: Mapped[int] = mapped_column(Integer, nullable=False)
     timestamp_seconds: Mapped[float] = mapped_column(Float, nullable=False)
     
-    # Frame image stored as JPEG bytes
-    frame_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    # Storage reference instead of binary data
+    storage_key: Mapped[str] = mapped_column(String(500), nullable=False)
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     
