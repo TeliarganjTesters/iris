@@ -47,7 +47,8 @@ def process_image(self, image_id: str):
         db.commit()
 
         # Load raw bytes
-        media_result = get_media_bytes(db, str(image_record.media_file_id))
+        identifier = image_record.storage_url or str(image_record.media_file_id)
+        media_result = get_media_bytes(db, identifier)
         if media_result is None:
             raise ValueError(f"Media file not found for image {image_id}")
 

@@ -13,7 +13,7 @@ import numpy as np
 
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status
-from fastapi.responses import Response
+from fastapi.responses import Response, RedirectResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
@@ -24,7 +24,7 @@ from models import (
     FrameDetectedObject, FrameExtractedText,
     User
 )
-from storage import DatabaseStorage
+from storage import DatabaseStorage, B2Storage
 from auth import hash_password, verify_password, create_access_token, get_current_user
 from tasks.image_tasks import process_image
 from tasks.video_tasks import process_video
@@ -211,9 +211,9 @@ async def upload_image(
             detail=f"File too large. Maximum size: {MAX_IMAGE_SIZE // (1024*1024)}MB"
         )
     
-    # Store file in database using storage abstraction
-    storage = DatabaseStorage(db)
-    media_file_id = await storage.save(
+    # Store file in Object Storage using storage abstraction
+    storage = B2Storage()
+    storage_key = await storage.save(
         content=content,
         content_type=file.content_type or "application/octet-stream",
         original_filename=file.filename
@@ -227,7 +227,8 @@ async def upload_image(
         filename=unique_filename,
         original_filename=file.filename,
         user_id=uuid.UUID(current_user["sub"]),
-        media_file_id=uuid.UUID(media_file_id),
+        media_file_id=None,
+        storage_url=storage_key,
         file_size=len(content),
         mime_type=file.content_type,
         processing_status="pending",
@@ -248,7 +249,7 @@ async def upload_image(
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
-        "media_url": f"/media/{media_file_id}",
+        "media_url": f"/media/{storage_key}",
         "processing_status": "pending",
         "status_url": f"/images/{image_record.id}",
     }
@@ -291,8 +292,8 @@ async def upload_video(
         )
     
     # Store video file in database using storage abstraction
-    storage = DatabaseStorage(db)
-    media_file_id = await storage.save(
+    storage = B2Storage()
+    storage_key = await storage.save(
         content=content,
         content_type=file.content_type or "video/mp4",
         original_filename=file.filename
@@ -327,7 +328,8 @@ async def upload_video(
         filename=unique_filename,
         original_filename=file.filename,
         user_id=uuid.UUID(current_user["sub"]),
-        media_file_id=uuid.UUID(media_file_id),
+        media_file_id=None,
+        storage_url=storage_key,
         duration_seconds=duration_seconds,
         fps=fps,
         width=width,
@@ -353,7 +355,7 @@ async def upload_video(
         "filename": unique_filename,
         "original_filename": file.filename,
         "size_bytes": len(content),
-        "media_url": f"/media/{media_file_id}",
+        "media_url": f"/media/{storage_key}",
         "duration_seconds": round(duration_seconds, 2),
         "fps": round(fps, 2),
         "dimensions": {"width": width, "height": height},
@@ -362,26 +364,55 @@ async def upload_video(
     }
 
 
-@app.get("/media/{media_id}")
-async def get_media(media_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
+@app.get("/media/{media_id:path}")
+async def get_media(media_id: str, db: AsyncSession = Depends(get_db)):
     """
-    Retrieve a media file (image or video) by ID.
-    Returns the raw file content with appropriate content type.
+    Retrieve a media file (image or video) by ID or Storage Key.
+    Returns a redirect to a presigned URL if B2 is enabled, else raw file content.
     """
-    storage = DatabaseStorage(db)
-    result = await storage.get(media_id)
-    
-    if result is None:
-        raise HTTPException(status_code=404, detail="Media file not found")
-    
-    content, content_type = result
-    return Response(content=content, media_type=content_type)
+    is_uuid = False
+    try:
+        if len(media_id) == 36:
+            uuid.UUID(media_id)
+            is_uuid = True
+    except ValueError:
+        pass
+
+    if is_uuid:
+        storage = DatabaseStorage(db)
+        result = await storage.get(media_id)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Media file not found")
+        content, content_type = result
+        return Response(content=content, media_type=content_type)
+        
+    try:
+        storage = B2Storage()
+        url = await storage.get_url(media_id)
+        if not url:
+            raise HTTPException(status_code=404, detail="Media file not found in B2")
+        return RedirectResponse(url=url)
+    except Exception as e:
+        logger.error(f"Error fetching media URL: {e}")
+        raise HTTPException(status_code=500, detail="Storage backend error")
 
 
-@app.delete("/media/{media_id}")
+@app.delete("/media/{media_id:path}")
 async def delete_media(media_id: str, db: AsyncSession = Depends(get_db), current_user: dict = Depends(get_current_user)):
-    """Delete a media file by ID."""
-    storage = DatabaseStorage(db)
+    """Delete a media file by ID or B2 path."""
+    is_uuid = False
+    try:
+        if len(media_id) == 36:
+            uuid.UUID(media_id)
+            is_uuid = True
+    except ValueError:
+        pass
+
+    if is_uuid:
+        storage = DatabaseStorage(db)
+    else:
+        storage = B2Storage()
+
     deleted = await storage.delete(media_id)
     
     if not deleted:
@@ -415,7 +446,7 @@ async def list_images(
                 "filename": img.filename,
                 "original_filename": img.original_filename,
                 "file_size": img.file_size,
-                "media_url": f"/media/{img.media_file_id}" if img.media_file_id else img.storage_url,
+                "media_url": f"/media/{img.media_file_id}" if img.media_file_id else f"/media/{img.storage_url}" if img.storage_url else None,
                 "processing_status": img.processing_status,
                 "created_at": img.created_at.isoformat()
             }
@@ -453,7 +484,7 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), c
         "id": str(image.id),
         "filename": image.filename,
         "original_filename": image.original_filename,
-        "media_url": f"/media/{image.media_file_id}" if image.media_file_id else image.storage_url,
+        "media_url": f"/media/{image.media_file_id}" if image.media_file_id else f"/media/{image.storage_url}" if image.storage_url else None,
         "file_size": image.file_size,
         "mime_type": image.mime_type,
         "width": image.width,
@@ -616,7 +647,7 @@ async def search_images(
         "results": [
             {
                 "image_id": str(item['image'].id),
-                "media_url": f"/media/{item['image'].media_file_id}" if item['image'].media_file_id else item['image'].storage_url,
+                "media_url": f"/media/{item['image'].media_file_id}" if item['image'].media_file_id else f"/media/{item['image'].storage_url}" if item['image'].storage_url else None,
                 "original_filename": item['image'].original_filename,
                 "scores": {
                     "clip": round(item['scores']['clip'], 4),
@@ -857,7 +888,7 @@ async def search_videos(
             {
                 "video_id": str(item['video'].id),
                 "original_filename": item['video'].original_filename,
-                "media_url": f"/media/{item['video'].media_file_id}" if item['video'].media_file_id else None,
+                "media_url": f"/media/{item['video'].media_file_id}" if item['video'].media_file_id else f"/media/{item['video'].storage_url}" if item['video'].storage_url else None,
                 "duration_seconds": round(item['video'].duration_seconds, 2) if item['video'].duration_seconds else None,
                 "frame_count": item['video'].frame_count,
                 "scores": {
@@ -917,7 +948,7 @@ async def list_videos(
                 "frame_count": video.frame_count,
                 "file_size": video.file_size,
                 "processing_status": video.processing_status,
-                "media_url": f"/media/{video.media_file_id}" if video.media_file_id else None,
+                "media_url": f"/media/{video.media_file_id}" if video.media_file_id else f"/media/{video.storage_url}" if video.storage_url else None,
                 "created_at": video.created_at.isoformat()
             }
             for video in videos
@@ -969,7 +1000,7 @@ async def get_video_details(video_id: str, db: AsyncSession = Depends(get_db), c
         "id": str(video.id),
         "filename": video.filename,
         "original_filename": video.original_filename,
-        "media_url": f"/media/{video.media_file_id}" if video.media_file_id else None,
+        "media_url": f"/media/{video.media_file_id}" if video.media_file_id else f"/media/{video.storage_url}" if video.storage_url else None,
         "duration_seconds": round(video.duration_seconds, 2) if video.duration_seconds else None,
         "fps": round(video.fps, 2) if video.fps else None,
         "dimensions": {"width": video.width, "height": video.height},
