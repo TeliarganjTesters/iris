@@ -85,6 +85,7 @@ def process_video(self, video_id: str):
         preprocess = models["clip_preprocess"]
         device = models["device"]
         yolo_model = models["yolo"]
+        yolo_device = models["yolo_device"]
         ocr_reader = models["ocr"]
 
         extracted_frame_count = 0
@@ -146,7 +147,7 @@ def process_video(self, video_id: str):
 
                 # ── 2. YOLOv8 Object Detection ─────────────────
                 try:
-                    yolo_results = yolo_model(pil_image, verbose=False)
+                    yolo_results = yolo_model(pil_image, verbose=False, device=yolo_device)
                     for res in yolo_results:
                         boxes = res.boxes
                         if boxes is not None:

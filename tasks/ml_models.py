@@ -8,6 +8,7 @@ import clip
 from ultralytics import YOLO
 import easyocr
 from loguru import logger
+from tasks.device_utils import get_torch_device, has_cuda
 
 _models = {}
 
@@ -20,7 +21,8 @@ def get_models() -> dict:
         clip_model, clip_preprocess, yolo, ocr, device
     """
     if not _models:
-        device = "cuda" if torch.cuda.is_available() else "cpu"
+        device = get_torch_device()
+        yolo_device = 0 if device == "cuda" else "cpu"
         logger.info(f"Loading ML models on device '{device}' ...")
 
         model, preprocess = clip.load("ViT-B/32", device=device)
@@ -29,9 +31,10 @@ def get_models() -> dict:
         logger.success("CLIP model loaded.")
 
         _models["yolo"] = YOLO("yolov8n.pt")
+        _models["yolo_device"] = yolo_device
         logger.success("YOLOv8 model loaded.")
 
-        _models["ocr"] = easyocr.Reader(["en"], gpu=torch.cuda.is_available())
+        _models["ocr"] = easyocr.Reader(["en"], gpu=has_cuda())
         logger.success("EasyOCR model loaded.")
 
         _models["device"] = device
