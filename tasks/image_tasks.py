@@ -61,6 +61,7 @@ def process_image(self, image_id: str):
         preprocess = models["clip_preprocess"]
         device = models["device"]
         yolo_model = models["yolo"]
+        yolo_device = models["yolo_device"]
         ocr_reader = models["ocr"]
 
         # ── 1. CLIP Embedding ──────────────────────────────────
@@ -85,7 +86,7 @@ def process_image(self, image_id: str):
         # ── 2. YOLOv8 Object Detection ────────────────────────
         detected_count = 0
         try:
-            results = yolo_model(pil_image, verbose=False)
+            results = yolo_model(pil_image, verbose=False, device=yolo_device)
             for result in results:
                 boxes = result.boxes
                 if boxes is not None:

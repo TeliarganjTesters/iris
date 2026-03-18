@@ -1,7 +1,10 @@
 /planning_docs/
 /venv/
+/.venv312/
 /uploads/
 __pycache__/
 *.pyc
 .env
 *.pt
+*.log
+*.pid

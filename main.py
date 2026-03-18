@@ -5,7 +5,6 @@ import tempfile
 from pathlib import Path
 from contextlib import asynccontextmanager
 
-import torch
 import clip
 import cv2
 from loguru import logger
@@ -28,6 +27,7 @@ from storage import DatabaseStorage, B2Storage
 from auth import hash_password, verify_password, create_access_token, get_current_user
 from tasks.image_tasks import process_image
 from tasks.video_tasks import process_video
+from tasks.device_utils import get_torch_device
 
 
 @asynccontextmanager
@@ -41,7 +41,7 @@ async def lifespan(app: FastAPI):
     # Load CLIP model (needed for search query encoding in FastAPI)
     # YOLO and EasyOCR are loaded by the Celery worker, not here.
     logger.info("Loading CLIP model...")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = get_torch_device()
     model, preprocess = clip.load("ViT-B/32", device=device)
     app.state.clip_model = model
     app.state.clip_preprocess = preprocess
