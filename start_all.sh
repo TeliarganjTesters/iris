@@ -171,7 +171,7 @@ if [ "$SETUP_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-CMD_FASTAPI="cd '$SCRIPT_DIR' && source '$VENV_ACTIVATE' && echo -e '${GREEN}FastAPI Server${NC}' && python -m uvicorn main:app --reload"
+CMD_FASTAPI="cd '$SCRIPT_DIR' && source '$VENV_ACTIVATE' && echo -e '${GREEN}FastAPI Server${NC}' && python -m uvicorn main:app --host 0.0.0.0 --reload"
 CMD_WORKER="cd '$SCRIPT_DIR' && source '$VENV_ACTIVATE' && echo -e '${YELLOW}Celery Worker${NC}' && python -m celery -A celery_app worker --loglevel=info --pool=solo --concurrency=1"
 CMD_FLOWER="cd '$SCRIPT_DIR' && source '$VENV_ACTIVATE' && echo -e '${MAGENTA}Flower Dashboard${NC}' && python -m celery -A celery_app flower --port=5555"
 
