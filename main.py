@@ -9,6 +9,7 @@ import clip
 import cv2
 from loguru import logger
 import numpy as np
+import torch
 
 from pydantic import BaseModel, Field
 from fastapi import FastAPI, File, UploadFile, HTTPException, Depends, status
@@ -891,6 +892,7 @@ async def search_videos(
                 "media_url": f"/media/{item['video'].media_file_id}" if item['video'].media_file_id else f"/media/{item['video'].storage_url}" if item['video'].storage_url else None,
                 "duration_seconds": round(item['video'].duration_seconds, 2) if item['video'].duration_seconds else None,
                 "frame_count": item['video'].frame_count,
+                "total_sampled_frames": item['video'].total_sampled_frames,
                 "scores": {
                     "clip": round(item['scores']['clip'], 4),
                     "object": round(item['scores']['object'], 4),
@@ -901,6 +903,7 @@ async def search_videos(
                     "frame_id": str(item['best_clip_frame'].id),
                     "frame_number": item['best_clip_frame'].frame_number,
                     "timestamp_seconds": round(item['best_clip_frame'].timestamp_seconds, 2),
+                    "frames_represented": item['best_clip_frame'].frames_represented,
                     "image_url": f"/videos/{item['video'].id}/frames/{item['best_clip_frame'].id}/image"
                 } if item['best_clip_frame'] else None,
                 "matched_objects": item['matched_objects'][:10],
@@ -946,6 +949,7 @@ async def list_videos(
                 "fps": round(video.fps, 2) if video.fps else None,
                 "dimensions": {"width": video.width, "height": video.height},
                 "frame_count": video.frame_count,
+                "total_sampled_frames": video.total_sampled_frames,
                 "file_size": video.file_size,
                 "processing_status": video.processing_status,
                 "media_url": f"/media/{video.media_file_id}" if video.media_file_id else f"/media/{video.storage_url}" if video.storage_url else None,
@@ -1005,6 +1009,7 @@ async def get_video_details(video_id: str, db: AsyncSession = Depends(get_db), c
         "fps": round(video.fps, 2) if video.fps else None,
         "dimensions": {"width": video.width, "height": video.height},
         "frame_count": video.frame_count,
+        "total_sampled_frames": video.total_sampled_frames,
         "file_size": video.file_size,
         "mime_type": video.mime_type,
         "processing_status": video.processing_status,
@@ -1058,6 +1063,7 @@ async def get_video_frames(
             {
                 "id": str(frame.id),
                 "frame_number": frame.frame_number,
+                "frames_represented": frame.frames_represented,
                 "timestamp_seconds": round(frame.timestamp_seconds, 2),
                 "dimensions": {"width": frame.width, "height": frame.height},
                 "has_embedding": frame.embedding is not None,

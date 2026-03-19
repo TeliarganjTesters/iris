@@ -294,6 +294,7 @@ class Video(Base):
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     frame_count: Mapped[int] = mapped_column(Integer, default=0)
+    total_sampled_frames: Mapped[int] = mapped_column(Integer, default=0)
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     mime_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     
@@ -346,6 +347,9 @@ class VideoFrame(Base):
     )
     
     frame_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    
+    # How many original sampled frames this deduplicated frame represents
+    frames_represented: Mapped[int] = mapped_column(Integer, default=1)
     timestamp_seconds: Mapped[float] = mapped_column(Float, nullable=False)
     
     # Storage reference instead of binary data
