@@ -1,6 +1,7 @@
 """
 Celery task for background video ML processing.
-Extracts frames and runs CLIP, YOLOv8, and EasyOCR on each frame.
+Extracts frames, deduplicates using histogram-based shot segmentation,
+and runs CLIP, YOLOv8, and EasyOCR on unique frames only.
 """
 import io
 import os
@@ -22,9 +23,13 @@ from models import (
 )
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes, sync_save_bytes
+from tasks.shot_segmentation import compute_histogram, is_duplicate
 
 # Must match the constant in main.py
 FRAME_EXTRACTION_INTERVAL = 1.0  # 1 frame per second
+
+# Shot segmentation: frames with histogram similarity >= this are skipped
+DEDUP_THRESHOLD = 0.95
 
 
 @celery.task(bind=True, max_retries=2, default_retry_delay=60)
@@ -34,8 +39,9 @@ def process_video(self, video_id: str):
 
     1. Load video bytes, write to temp file
     2. Extract frames at FRAME_EXTRACTION_INTERVAL
-    3. For each frame: CLIP + YOLOv8 + EasyOCR → save records
-    4. Update processing_status to 'completed' (or 'failed')
+    3. Deduplicate frames using HSV histogram comparison
+    4. For each unique frame: CLIP + YOLOv8 + EasyOCR → save records
+    5. Update processing_status to 'completed' (or 'failed')
     """
     logger.info(f"[Task] Starting video processing: {video_id}")
     db = SyncSession()
@@ -88,10 +94,16 @@ def process_video(self, video_id: str):
         yolo_device = models["yolo_device"]
         ocr_reader = models["ocr"]
 
-        extracted_frame_count = 0
+        extracted_frame_count = 0  # Unique frames kept after dedup
+        total_sampled = 0          # Total frames sampled (before dedup)
         total_objects = 0
         total_texts = 0
         frame_number = 0
+
+        # Shot segmentation state
+        prev_hist = None
+        prev_frame_record = None  # Reference to the last kept frame record
+        represented_count = 0  # How many sampled frames the current segment covers
 
         while True:
             ret, frame = cap.read()
@@ -99,7 +111,27 @@ def process_video(self, video_id: str):
                 break
 
             if frame_number % frames_to_skip == 0:
+                total_sampled += 1
                 timestamp_seconds = frame_number / fps if fps > 0 else 0
+
+                # ── Shot segmentation: histogram dedup ─────────
+                current_hist = compute_histogram(frame)
+
+                if prev_hist is not None:
+                    dup, similarity = is_duplicate(prev_hist, current_hist, DEDUP_THRESHOLD)
+                    if dup:
+                        # Duplicate frame — skip ML processing, just count it
+                        represented_count += 1
+                        frame_number += 1
+                        continue
+
+                # This frame is unique (or the first frame).
+                # Update the previous kept frame's count with accumulated duplicates.
+                if prev_frame_record is not None and represented_count > 1:
+                    prev_frame_record.frames_represented = represented_count
+
+                represented_count = 1
+                prev_hist = current_hist
 
                 # Convert BGR → RGB → PIL
                 frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
@@ -117,7 +149,7 @@ def process_video(self, video_id: str):
                     original_filename=f"frame_{frame_number}.jpg"
                 )
 
-                # Create frame record
+                # Create frame record with frames_represented
                 frame_record = VideoFrame(
                     video_id=video_record.id,
                     frame_number=extracted_frame_count,
@@ -125,9 +157,11 @@ def process_video(self, video_id: str):
                     storage_key=frame_storage_key,
                     width=width,
                     height=height,
+                    frames_represented=represented_count,
                 )
                 db.add(frame_record)
                 db.flush()  # Get frame ID
+                prev_frame_record = frame_record
 
                 # ── 1. CLIP Embedding ──────────────────────────
                 try:
@@ -201,21 +235,30 @@ def process_video(self, video_id: str):
                 if extracted_frame_count % 10 == 0:
                     video_record.processed_frames = extracted_frame_count
                     db.commit()
-                    logger.info(f"[Task] Processed {extracted_frame_count} frames for {video_id}")
+                    logger.info(f"[Task] Processed {extracted_frame_count} unique frames for {video_id}")
 
             frame_number += 1
 
         cap.release()
 
+        # Update the last kept frame's represented count to include
+        # any trailing duplicate frames at the end of the video
+        if prev_frame_record is not None and represented_count > 1:
+            prev_frame_record.frames_represented = represented_count
+
         # ── Final update ───────────────────────────────────────
         video_record.frame_count = extracted_frame_count
+        video_record.total_sampled_frames = total_sampled
         video_record.processed_frames = extracted_frame_count
         video_record.processing_status = "completed"
         db.commit()
 
+        dedup_removed = total_sampled - extracted_frame_count
         logger.success(
             f"[Task] Video processing completed: {video_id} — "
-            f"{extracted_frame_count} frames, {total_objects} objects, {total_texts} texts"
+            f"sampled {total_sampled} frames, kept {extracted_frame_count} unique "
+            f"(removed {dedup_removed} duplicates), "
+            f"{total_objects} objects, {total_texts} texts"
         )
 
     except Exception as exc:
