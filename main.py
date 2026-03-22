@@ -499,6 +499,49 @@ async def get_image_details(image_id: str, db: AsyncSession = Depends(get_db), c
     }
 
 
+def _apply_softmax_and_filter(
+    scored_items: list,
+    score_key: str,
+    threshold_pct: float,
+    temperature: float = 0.05,
+) -> list:
+    """Apply threshold filtering then softmax normalization to a sorted list of scored items.
+    
+    Args:
+        scored_items: List of dicts with a 'scores' sub-dict, sorted descending by score_key.
+        score_key: The key inside item['scores'] to use (e.g. 'final').
+        threshold_pct: Drop items whose score is below top_score * threshold_pct (0.0–1.0).
+        temperature: Softmax temperature. Lower = sharper distribution.
+    
+    Adds 'relevance_score' (float 0–1) and 'relevance_pct' (float 0–100) into each
+    item['scores'] dict in-place, and returns the filtered list.
+    """
+    if not scored_items:
+        return scored_items
+
+    top_score = scored_items[0]['scores'][score_key]
+    cutoff = top_score * threshold_pct
+
+    # Threshold filtering
+    filtered = [item for item in scored_items if item['scores'][score_key] >= cutoff]
+
+    if not filtered:
+        return filtered
+
+    # Softmax normalization (with numerical stability via max subtraction)
+    raw = np.array([item['scores'][score_key] for item in filtered], dtype=np.float64)
+    scaled = raw / temperature
+    scaled -= scaled.max()  # numerical stability
+    exp_scores = np.exp(scaled)
+    softmax = exp_scores / exp_scores.sum()
+
+    for item, sm in zip(filtered, softmax):
+        item['scores']['relevance_score'] = round(float(sm), 4)
+        item['scores']['relevance_pct'] = round(float(sm) * 100, 1)
+
+    return filtered
+
+
 @app.get("/search")
 async def search_images(
     query: str,
@@ -506,6 +549,7 @@ async def search_images(
     clip_weight: float = 0.5,
     object_weight: float = 0.3,
     text_weight: float = 0.2,
+    threshold_pct: float = 0.80,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
@@ -514,7 +558,11 @@ async def search_images(
     - CLIP semantic similarity
     - Exact object name matching (YOLO classes)
     - Token overlap for OCR text
-    
+
+    Results below `threshold_pct` of the top score are filtered out.
+    Each result includes `relevance_score` (0–1) and `relevance_pct` (0–100)
+    computed via softmax normalization over the filtered result set.
+
     Returns ranked results with individual scores.
     """
     search_start = time.perf_counter()
@@ -636,7 +684,10 @@ async def search_images(
     
     # Sort by final score descending
     image_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
-    
+
+    # Apply threshold filtering and softmax normalization
+    image_scores = _apply_softmax_and_filter(image_scores, 'final', threshold_pct)
+
     # Take top results
     top_results = image_scores[:limit]
     
@@ -654,7 +705,9 @@ async def search_images(
                     "clip": round(item['scores']['clip'], 4),
                     "object": round(item['scores']['object'], 4),
                     "text": round(item['scores']['text'], 4),
-                    "final": round(item['scores']['final'], 4)
+                    "final": round(item['scores']['final'], 4),
+                    "relevance_score": item['scores'].get('relevance_score', 0.0),
+                    "relevance_pct": item['scores'].get('relevance_pct', 0.0)
                 },
                 "matched_objects": list(set(item['matched_objects'])),
                 "matched_texts": item['matched_texts'][:5]  # Limit text matches shown
@@ -678,6 +731,7 @@ async def search_videos(
     clip_weight: float = 0.5,
     object_weight: float = 0.3,
     text_weight: float = 0.2,
+    threshold_pct: float = 0.80,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user)
 ):
@@ -686,7 +740,11 @@ async def search_videos(
     - CLIP semantic similarity (via pgvector on frames)
     - Exact object name matching (YOLO classes across frames)
     - Token overlap for OCR text (text extracted from frames)
-    
+
+    Results below `threshold_pct` of the top score are filtered out.
+    Each result includes `relevance_score` (0–1) and `relevance_pct` (0–100)
+    computed via softmax normalization over the filtered result set.
+
     Each video is scored by aggregating the best scores from its frames.
     Returns ranked results with individual scores and best matching frame info.
     """
@@ -876,7 +934,10 @@ async def search_videos(
     
     # Sort by final score descending
     video_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
-    
+
+    # Apply threshold filtering and softmax normalization
+    video_scores = _apply_softmax_and_filter(video_scores, 'final', threshold_pct)
+
     # Take top k results
     top_results = video_scores[:limit]
     
@@ -897,7 +958,9 @@ async def search_videos(
                     "clip": round(item['scores']['clip'], 4),
                     "object": round(item['scores']['object'], 4),
                     "text": round(item['scores']['text'], 4),
-                    "final": round(item['scores']['final'], 4)
+                    "final": round(item['scores']['final'], 4),
+                    "relevance_score": item['scores'].get('relevance_score', 0.0),
+                    "relevance_pct": item['scores'].get('relevance_pct', 0.0)
                 },
                 "best_matching_frame": {
                     "frame_id": str(item['best_clip_frame'].id),
