@@ -1,6 +1,7 @@
 """Image endpoints: upload, list, and detail."""
 
 import uuid
+from typing import List
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
@@ -84,6 +85,84 @@ async def upload_image(
         "processing_status": "pending",
         "status_url": f"/images/{image_record.id}",
     }
+
+
+@router.post("/upload/images/bulk", status_code=202)
+async def upload_images_bulk(
+    files: List[UploadFile] = File(...),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user)
+):
+    """
+    Bulk upload multiple image files and enqueue them for ML processing.
+    """
+    logger.info(f"Received bulk image upload request for {len(files)} files")
+    
+    responses = []
+    storage = B2Storage()
+    user_uuid = uuid.UUID(current_user["sub"])
+    
+    for file in files:
+        file_ext = Path(file.filename).suffix.lower()
+        if file_ext not in ALLOWED_IMAGE_EXTENSIONS:
+            responses.append({
+                "original_filename": file.filename, 
+                "error": f"File type not allowed. Allowed types: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}"
+            })
+            continue
+            
+        content = await file.read()
+        if len(content) > MAX_IMAGE_SIZE:
+            responses.append({
+                "original_filename": file.filename, 
+                "error": f"File too large. Maximum size: {MAX_IMAGE_SIZE // (1024*1024)}MB"
+            })
+            continue
+            
+        try:
+            storage_key = await storage.save(
+                content=content,
+                content_type=file.content_type or "application/octet-stream",
+                original_filename=file.filename
+            )
+            
+            unique_filename = f"{uuid.uuid4()}{file_ext}"
+            image_record = Image(
+                filename=unique_filename,
+                original_filename=file.filename,
+                user_id=user_uuid,
+                media_file_id=None,
+                storage_url=storage_key,
+                file_size=len(content),
+                mime_type=file.content_type,
+                processing_status="pending",
+            )
+            db.add(image_record)
+            await db.commit()
+            await db.refresh(image_record)
+            
+            process_image.delay(str(image_record.id))
+            logger.info(f"Image '{file.filename}' enqueued for processing (id={image_record.id})")
+            
+            responses.append({
+                "message": "Image uploaded, processing started",
+                "id": str(image_record.id),
+                "user_id": current_user["sub"],
+                "filename": unique_filename,
+                "original_filename": file.filename,
+                "size_bytes": len(content),
+                "media_url": f"/media/{storage_key}",
+                "processing_status": "pending",
+                "status_url": f"/images/{image_record.id}",
+            })
+        except Exception as e:
+            logger.error(f"Error processing {file.filename}: {str(e)}")
+            responses.append({
+                "original_filename": file.filename, 
+                "error": "Internal server error during upload"
+            })
+            
+    return {"results": responses}
 
 
 @router.get("/images")
