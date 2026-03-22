@@ -1,0 +1,29 @@
+"""
+SQLAlchemy ORM models for Iris API.
+Re-exports all model classes for backward-compatible imports.
+"""
+from models.media_file import MediaFile
+from models.image import Image
+from models.image_embedding import ImageEmbedding
+from models.detected_object import DetectedObject
+from models.extracted_text import ExtractedText
+from models.video import Video
+from models.video_frame import VideoFrame
+from models.frame_embedding import FrameEmbedding
+from models.frame_detected_object import FrameDetectedObject
+from models.frame_extracted_text import FrameExtractedText
+from models.user import User
+
+__all__ = [
+    "MediaFile",
+    "Image",
+    "ImageEmbedding",
+    "DetectedObject",
+    "ExtractedText",
+    "Video",
+    "VideoFrame",
+    "FrameEmbedding",
+    "FrameDetectedObject",
+    "FrameExtractedText",
+    "User",
+]
