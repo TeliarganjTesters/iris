@@ -20,6 +20,7 @@ from database import SyncSession
 from models import (
     Video, VideoFrame, FrameEmbedding,
     FrameDetectedObject, FrameExtractedText,
+    VideoTranscript,
 )
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes, sync_save_bytes
@@ -75,6 +76,33 @@ def process_video(self, video_id: str):
             tmp_file.write(content)
             tmp_path = tmp_file.name
 
+        # ── Get ML models ──────────────────────────────────────
+        models = get_models()
+        clip_model = models["clip_model"]
+        preprocess = models["clip_preprocess"]
+        device = models["device"]
+        yolo_model = models["yolo"]
+        yolo_device = models["yolo_device"]
+        ocr_reader = models["ocr"]
+        whisper_model = models["whisper"]
+
+        # ── Transcribe video ───────────────────────────────────
+        try:
+            logger.info(f"[Task] Running Faster-Whisper on {video_id}")
+            segments, _ = whisper_model.transcribe(tmp_path, vad_filter=True)
+            for segment in segments:
+                transcript_record = VideoTranscript(
+                    video_id=video_record.id,
+                    start_time=float(segment.start),
+                    end_time=float(segment.end),
+                    text=segment.text
+                )
+                db.add(transcript_record)
+            db.commit()
+            logger.success(f"[Task] Transcription completed for {video_id}")
+        except Exception as e:
+            logger.warning(f"[Task] Whisper transcription failed for {video_id}: {e}")
+
         # ── Extract video metadata ─────────────────────────────
         cap = cv2.VideoCapture(tmp_path)
         if not cap.isOpened():
@@ -84,15 +112,6 @@ def process_video(self, video_id: str):
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         frames_to_skip = max(1, int(fps * FRAME_EXTRACTION_INTERVAL)) if fps > 0 else 1
-
-        # ── Get ML models ──────────────────────────────────────
-        models = get_models()
-        clip_model = models["clip_model"]
-        preprocess = models["clip_preprocess"]
-        device = models["device"]
-        yolo_model = models["yolo"]
-        yolo_device = models["yolo_device"]
-        ocr_reader = models["ocr"]
 
         extracted_frame_count = 0  # Unique frames kept after dedup
         total_sampled = 0          # Total frames sampled (before dedup)

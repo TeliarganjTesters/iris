@@ -27,3 +27,4 @@ boto3>=1.34.0
 botocore>=1.34.0
 aioboto3>=13.0.0
 git+https://github.com/openai/CLIP.git
+faster-whisper
