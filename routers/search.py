@@ -174,9 +174,10 @@ async def search_videos(
     request: Request,
     query: str,
     limit: int = 10,
-    clip_weight: float = 0.5,
+    clip_weight: float = 0.4,
     object_weight: float = 0.3,
-    text_weight: float = 0.2,
+    text_weight: float = 0.15,
+    transcript_weight: float = 0.15,
     threshold_pct: float = 0.80,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(get_current_user),
@@ -241,7 +242,7 @@ async def search_videos(
 
     videos_query = await db.execute(
         select(Video)
-        .options(selectinload(Video.frames))
+        .options(selectinload(Video.frames), selectinload(Video.transcripts))
         .where(Video.id.in_(list(video_ids)))
     )
     videos = videos_query.scalars().all()
@@ -250,11 +251,23 @@ async def search_videos(
     for video in videos:
         scores = {
             'clip': video_best_frames[video.id]['similarity'],
-            'object': 0.0, 'text': 0.0, 'final': 0.0,
+            'object': 0.0, 'text': 0.0, 'transcript': 0.0, 'final': 0.0,
         }
         best_clip_frame_id = video_best_frames[video.id]['frame_id']
         best_clip_frame = next((f for f in video.frames if f.id == best_clip_frame_id), None)
-        all_matched_objects, all_matched_texts = [], []
+        all_matched_objects, all_matched_texts, all_matched_transcripts = [], [], []
+
+        if hasattr(video, "transcripts") and video.transcripts:
+            for tr in video.transcripts:
+                tr_lower = tr.text.lower()
+                for token in query_tokens:
+                    if token in tr_lower:
+                        all_matched_transcripts.append({
+                            "text": tr.text,
+                            "start_time": tr.start_time,
+                            "end_time": tr.end_time
+                        })
+                        scores['transcript'] = 1.0
 
         frame_ids = [f.id for f in video.frames]
         if frame_ids:
@@ -296,7 +309,8 @@ async def search_videos(
 
         scores['final'] = (clip_weight * scores['clip'] +
                            object_weight * scores['object'] +
-                           text_weight * scores['text'])
+                           text_weight * scores['text'] +
+                           transcript_weight * scores['transcript'])
 
         # Deduplicate by keeping highest-confidence entry per key
         unique_objects: dict = {}
@@ -316,6 +330,7 @@ async def search_videos(
             'best_clip_frame': best_clip_frame,
             'matched_objects': list(unique_objects.values()),
             'matched_texts': list(unique_texts.values()),
+            'matched_transcripts': all_matched_transcripts,
         })
 
     video_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
@@ -344,6 +359,7 @@ async def search_videos(
                     "clip": round(item['scores']['clip'], 4),
                     "object": round(item['scores']['object'], 4),
                     "text": round(item['scores']['text'], 4),
+                    "transcript": round(item['scores']['transcript'], 4),
                     "final": round(item['scores']['final'], 4),
                     "relevance_score": item['scores'].get('relevance_score', 0.0),
                     "relevance_pct": item['scores'].get('relevance_pct', 0.0),
@@ -359,6 +375,7 @@ async def search_videos(
                 } if item['best_clip_frame'] else None,
                 "matched_objects": item['matched_objects'][:10],
                 "matched_texts": item['matched_texts'][:5],
+                "matched_transcripts": item['matched_transcripts'][:5],
             }
             for item in top_results
         ],
