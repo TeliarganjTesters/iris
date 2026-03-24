@@ -87,5 +87,13 @@ class Image(Base):
         cascade="all, delete-orphan"
     )
 
+    # Image EXIF metadata
+    exif: Mapped[Optional["ImageExif"]] = relationship(
+        "ImageExif",
+        back_populates="image",
+        uselist=False,
+        cascade="all, delete-orphan"
+    )
+
     def __repr__(self) -> str:
         return f"<Image(id={self.id}, filename={self.filename})>"
