@@ -7,6 +7,7 @@ import torch
 import clip
 from ultralytics import YOLO
 import easyocr
+from faster_whisper import WhisperModel
 from loguru import logger
 from tasks.device_utils import get_torch_device, has_cuda
 
@@ -36,6 +37,10 @@ def get_models() -> dict:
 
         _models["ocr"] = easyocr.Reader(["en"], gpu=has_cuda())
         logger.success("EasyOCR model loaded.")
+
+        whisper_compute = "float16" if device == "cuda" else "int8"
+        _models["whisper"] = WhisperModel("large-v3-turbo", device=device, compute_type=whisper_compute)
+        logger.success("Whisper model loaded.")
 
         _models["device"] = device
         logger.success("All ML models ready.")

@@ -77,6 +77,13 @@ class Video(Base):
         back_populates="video",
         cascade="all, delete-orphan"
     )
+    
+    # Relationship to transcripts
+    transcripts: Mapped[List["VideoTranscript"]] = relationship(
+        "VideoTranscript",
+        back_populates="video",
+        cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<Video(id={self.id}, filename={self.filename}, frames={self.frame_count})>"

@@ -12,6 +12,7 @@ from models.video_frame import VideoFrame
 from models.frame_embedding import FrameEmbedding
 from models.frame_detected_object import FrameDetectedObject
 from models.frame_extracted_text import FrameExtractedText
+from models.video_transcript import VideoTranscript
 from models.user import User
 
 __all__ = [
@@ -25,5 +26,6 @@ __all__ = [
     "FrameEmbedding",
     "FrameDetectedObject",
     "FrameExtractedText",
+    "VideoTranscript",
     "User",
 ]
