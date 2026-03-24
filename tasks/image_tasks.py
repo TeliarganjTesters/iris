@@ -7,13 +7,13 @@ import uuid
 
 import numpy as np
 import torch
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ExifTags
 from loguru import logger
 from sqlalchemy import select
 
 from celery_app import celery
 from database import SyncSession
-from models import Image, ImageEmbedding, DetectedObject, ExtractedText
+from models import Image, ImageEmbedding, DetectedObject, ExtractedText, ImageExif
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes
 
@@ -53,7 +53,99 @@ def process_image(self, image_id: str):
             raise ValueError(f"Media file not found for image {image_id}")
 
         content, _ = media_result
-        pil_image = PILImage.open(io.BytesIO(content)).convert("RGB")
+        pil_image_raw = PILImage.open(io.BytesIO(content))
+
+        # ── EXIF Extraction ────────────────────────────────────
+        try:
+            exif_dict = pil_image_raw.getexif()
+            if exif_dict:
+                from datetime import datetime
+                
+                def _sanitize(v):
+                    if isinstance(v, str): return v.replace('\x00', '').strip()
+                    if isinstance(v, list): return [_sanitize(i) for i in v]
+                    if isinstance(v, tuple): return tuple(_sanitize(i) for i in v)
+                    if isinstance(v, dict): return {k: _sanitize(val) for k, val in v.items()}
+                    return v
+                
+                exif_data = {}
+                gps_lat = None
+                gps_lon = None
+                
+                for tag_id, value in exif_dict.items():
+                    tag_name = ExifTags.TAGS.get(tag_id, tag_id)
+                    if isinstance(value, bytes):
+                        try: value = value.decode('utf-8')
+                        except: value = str(value)
+                    elif not isinstance(value, (int, float, str, list, dict, tuple)):
+                        value = str(value)
+                    exif_data[tag_name] = _sanitize(value)
+
+                gps_info = exif_dict.get_ifd(ExifTags.IFD.GPSInfo) if hasattr(exif_dict, 'get_ifd') else None
+                if gps_info:
+                    gps_data = {}
+                    for tag_id, value in gps_info.items():
+                        tag_name = ExifTags.GPSTAGS.get(tag_id, tag_id)
+                        if isinstance(value, bytes):
+                            try: value = value.decode('utf-8')
+                            except: value = str(value)
+                        elif not isinstance(value, (int, float, str, list, dict, tuple)):
+                            value = str(value)
+                        gps_data[tag_name] = _sanitize(value)
+                    exif_data['GPSInfo'] = gps_data
+                    
+                    if 'GPSLatitude' in gps_data and 'GPSLongitude' in gps_data:
+                        def _conv(v): return float(v[0]) + float(v[1])/60.0 + float(v[2])/3600.0
+                        try:
+                            lat = _conv(gps_data['GPSLatitude'])
+                            if gps_data.get('GPSLatitudeRef', 'N') != 'N': lat = -lat
+                            lon = _conv(gps_data['GPSLongitude'])
+                            if gps_data.get('GPSLongitudeRef', 'E') != 'E': lon = -lon
+                            gps_lat, gps_lon = lat, lon
+                        except Exception as e:
+                            logger.warning(f"GPS parse error: {e}")
+
+                dto = exif_data.get('DateTimeOriginal')
+                dto_parsed = None
+                if isinstance(dto, str):
+                    try: dto_parsed = datetime.strptime(dto, "%Y:%m:%d %H:%M:%S")
+                    except ValueError: pass
+                
+                def _safe_float(val):
+                    try: return float(val)
+                    except: return None
+
+                def _safe_int(val):
+                    try: return int(float(val))
+                    except: return None
+
+                image_exif = ImageExif(
+                    image_id=image_record.id,
+                    make=str(exif_data.get('Make')) if 'Make' in exif_data else None,
+                    model=str(exif_data.get('Model')) if 'Model' in exif_data else None,
+                    software=str(exif_data.get('Software')) if 'Software' in exif_data else None,
+                    datetime_original=dto_parsed,
+                    offset_time=str(exif_data.get('OffsetTimeOriginal') or exif_data.get('OffsetTime')) if ('OffsetTimeOriginal' in exif_data or 'OffsetTime' in exif_data) else None,
+                    subsec_time=str(exif_data.get('SubsecTimeOriginal') or exif_data.get('SubsecTime')) if ('SubsecTimeOriginal' in exif_data or 'SubsecTime' in exif_data) else None,
+                    gps_latitude=gps_lat,
+                    gps_longitude=gps_lon,
+                    orientation=_safe_int(exif_data.get('Orientation')),
+                    pixel_x_dimension=_safe_int(exif_data.get('ExifImageWidth') or exif_data.get('PixelXDimension')),
+                    pixel_y_dimension=_safe_int(exif_data.get('ExifImageHeight') or exif_data.get('PixelYDimension')),
+                    iso=_safe_int(exif_data.get('ISOSpeedRatings') or exif_data.get('PhotographicSensitivity')),
+                    f_stop=_safe_float(exif_data.get('FNumber')),
+                    shutter_speed=str(exif_data.get('ExposureTime')) if 'ExposureTime' in exif_data else None,
+                    focal_length=_safe_float(exif_data.get('FocalLength')),
+                    raw_data=exif_data
+                )
+                db.add(image_exif)
+                db.commit()
+                logger.info(f"[Task] EXIF saved for image {image_id}")
+        except Exception as e:
+            logger.warning(f"[Task] EXIF extraction failed for {image_id}: {e}")
+
+        # Continue with RGB image
+        pil_image = pil_image_raw.convert("RGB")
 
         # ── Get ML models ──────────────────────────────────────
         models = get_models()

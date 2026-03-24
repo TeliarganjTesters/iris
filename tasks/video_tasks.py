@@ -20,7 +20,7 @@ from database import SyncSession
 from models import (
     Video, VideoFrame, FrameEmbedding,
     FrameDetectedObject, FrameExtractedText,
-    VideoTranscript,
+    VideoTranscript, VideoExif
 )
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes, sync_save_bytes
@@ -75,6 +75,75 @@ def process_video(self, video_id: str):
         with tempfile.NamedTemporaryFile(suffix=file_ext, delete=False) as tmp_file:
             tmp_file.write(content)
             tmp_path = tmp_file.name
+
+        # ── EXIF / Metadata Extraction ─────────────────────────
+        try:
+            import av
+            from datetime import datetime
+            import re
+            
+            def _sanitize(v):
+                if isinstance(v, str): return v.replace('\x00', '').strip()
+                if isinstance(v, list): return [_sanitize(i) for i in v]
+                if isinstance(v, tuple): return tuple(_sanitize(i) for i in v)
+                if isinstance(v, dict): return {k: _sanitize(val) for k, val in v.items()}
+                return v
+            
+            container = av.open(tmp_path)
+            meta_dict = dict(container.metadata) if container.metadata else {}
+            
+            video_stream = next((s for s in container.streams if s.type == 'video'), None)
+            if video_stream and video_stream.metadata:
+                meta_dict.update(dict(video_stream.metadata))
+                
+            make = meta_dict.get('make')
+            model = meta_dict.get('model')
+            
+            creation_time_str = meta_dict.get('creation_time')
+            creation_time = None
+            if creation_time_str:
+                try:
+                    # e.g., '2023-01-01T10:00:00Z' or '2023-01-01 10:00:00'
+                    creation_time_str_clean = creation_time_str.replace('Z', '+00:00')
+                    creation_time = datetime.fromisoformat(creation_time_str_clean)
+                except ValueError:
+                    try:
+                         creation_time = datetime.strptime(creation_time_str[0:19], "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                         pass
+            
+            location = meta_dict.get('location')
+            gps_lat, gps_lon = None, None
+            if location:
+                # ISO 6709 standard parsing: Lat, Lon, optional Altitude, trailing slash
+                match = re.search(r'^([+-]\d+\.?\d*)([+-]\d+\.?\d*)([+-]\d+\.?\d*)?\/$', location.strip())
+                if match:
+                    try:
+                        gps_lat = float(match.group(1))  # Latitude is always first
+                        gps_lon = float(match.group(2))  # Longitude is always second
+                    except ValueError:
+                        pass
+                        
+            # Apply sanitizer to meta_dict
+            meta_dict = _sanitize(meta_dict)
+            make = _sanitize(make)
+            model = _sanitize(model)
+            
+            video_exif = VideoExif(
+                video_id=video_record.id,
+                make=make,
+                model=model,
+                creation_time=creation_time,
+                gps_latitude=gps_lat,
+                gps_longitude=gps_lon,
+                raw_data=meta_dict
+            )
+            db.add(video_exif)
+            db.commit()
+            logger.info(f"[Task] Metadata saved for video {video_id}")
+            container.close()
+        except Exception as e:
+            logger.warning(f"[Task] Video metadata extraction failed for {video_id}: {e}")
 
         # ── Get ML models ──────────────────────────────────────
         models = get_models()

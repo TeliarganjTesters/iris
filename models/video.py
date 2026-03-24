@@ -85,5 +85,13 @@ class Video(Base):
         cascade="all, delete-orphan"
     )
 
+    # Video metadata/EXIF
+    exif: Mapped[Optional["VideoExif"]] = relationship(
+        "VideoExif",
+        back_populates="video",
+        uselist=False,
+        cascade="all, delete-orphan"
+    )
+
     def __repr__(self) -> str:
         return f"<Video(id={self.id}, filename={self.filename}, frames={self.frame_count})>"
