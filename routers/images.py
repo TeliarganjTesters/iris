@@ -82,6 +82,7 @@ async def upload_image(
         "original_filename": file.filename,
         "size_bytes": len(content),
         "media_url": f"/media/{storage_key}",
+        "thumbnail_url": None,
         "processing_status": "pending",
         "status_url": f"/images/{image_record.id}",
     }
@@ -152,6 +153,7 @@ async def upload_images_bulk(
                 "original_filename": file.filename,
                 "size_bytes": len(content),
                 "media_url": f"/media/{storage_key}",
+                "thumbnail_url": None,
                 "processing_status": "pending",
                 "status_url": f"/images/{image_record.id}",
             })
@@ -193,6 +195,9 @@ async def list_images(
                 "media_url": (
                     f"/media/{img.media_file_id}" if img.media_file_id
                     else f"/media/{img.storage_url}" if img.storage_url else None
+                ),
+                "thumbnail_url": (
+                    f"/media/{img.thumbnail_url}" if img.thumbnail_url else None
                 ),
                 "processing_status": img.processing_status,
                 "created_at": img.created_at.isoformat()
@@ -237,6 +242,9 @@ async def get_image_details(
         "media_url": (
             f"/media/{image.media_file_id}" if image.media_file_id
             else f"/media/{image.storage_url}" if image.storage_url else None
+        ),
+        "thumbnail_url": (
+            f"/media/{image.thumbnail_url}" if image.thumbnail_url else None
         ),
         "file_size": image.file_size,
         "mime_type": image.mime_type,

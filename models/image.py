@@ -40,6 +40,7 @@ class Image(Base):
         nullable=True
     )
     storage_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    thumbnail_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     file_size: Mapped[int] = mapped_column(Integer, nullable=False)
     mime_type: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
