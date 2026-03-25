@@ -145,6 +145,46 @@ def process_video(self, video_id: str):
         except Exception as e:
             logger.warning(f"[Task] Video metadata extraction failed for {video_id}: {e}")
 
+        # ── Thumbnail Generation ───────────────────────────────
+        try:
+            logger.info(f"[Task] Generating thumbnail for {video_id}")
+            cap_thumb = cv2.VideoCapture(tmp_path)
+            if cap_thumb.isOpened():
+                # Seek to 1 second
+                cap_thumb.set(cv2.CAP_PROP_POS_MSEC, 1000)
+                ret, frame = cap_thumb.read()
+                if not ret:
+                    # Fallback to start if video is shorter than 1s
+                    cap_thumb.set(cv2.CAP_PROP_POS_MSEC, 0)
+                    ret, frame = cap_thumb.read()
+                
+                if ret:
+                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                    pil_image_thumb = PILImage.fromarray(frame_rgb)
+                    
+                    thumb_width = 400
+                    orig_w, orig_h = pil_image_thumb.size
+                    if orig_w > thumb_width:
+                        thumb_height = int((thumb_width / orig_w) * orig_h)
+                    else:
+                        thumb_width, thumb_height = orig_w, orig_h
+
+                    thumb_img = pil_image_thumb.resize((thumb_width, thumb_height), PILImage.Resampling.LANCZOS)
+                    
+                    thumb_io = io.BytesIO()
+                    thumb_img.save(thumb_io, format="JPEG", quality=85)
+                    thumb_bytes = thumb_io.getvalue()
+                    
+                    thumb_key = sync_save_bytes(thumb_bytes, "image/jpeg", f"thumbnail_{video_id}.jpg")
+                    video_record.thumbnail_url = thumb_key
+                    db.commit()
+                    logger.success(f"[Task] Thumbnail generated and uploaded for {video_id}")
+                else:
+                    logger.warning(f"[Task] Could not read any frame for thumbnail of {video_id}")
+                cap_thumb.release()
+        except Exception as e:
+            logger.warning(f"[Task] Thumbnail generation failed for {video_id}: {e}")
+
         # ── Get ML models ──────────────────────────────────────
         models = get_models()
         clip_model = models["clip_model"]

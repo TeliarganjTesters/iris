@@ -40,6 +40,7 @@ class Video(Base):
         nullable=True
     )
     storage_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    thumbnail_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     # Video metadata
     duration_seconds: Mapped[Optional[float]] = mapped_column(Float, nullable=True)

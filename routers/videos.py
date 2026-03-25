@@ -156,6 +156,9 @@ async def list_videos(
                     f"/media/{v.media_file_id}" if v.media_file_id
                     else f"/media/{v.storage_url}" if v.storage_url else None
                 ),
+                "thumbnail_url": (
+                    f"/media/{v.thumbnail_url}" if v.thumbnail_url else None
+                ),
                 "created_at": v.created_at.isoformat()
             }
             for v in videos
@@ -210,6 +213,9 @@ async def get_video_details(
         "media_url": (
             f"/media/{video.media_file_id}" if video.media_file_id
             else f"/media/{video.storage_url}" if video.storage_url else None
+        ),
+        "thumbnail_url": (
+            f"/media/{video.thumbnail_url}" if video.thumbnail_url else None
         ),
         "duration_seconds": round(video.duration_seconds, 2) if video.duration_seconds else None,
         "fps": round(video.fps, 2) if video.fps else None,
