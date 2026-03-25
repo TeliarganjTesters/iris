@@ -144,7 +144,49 @@ def process_image(self, image_id: str):
         except Exception as e:
             logger.warning(f"[Task] EXIF extraction failed for {image_id}: {e}")
 
-        # Continue with RGB image
+        # ── Thumbnail Generation ───────────────────────────────
+        try:
+            thumb_width = 400
+            orig_w, orig_h = pil_image_raw.size
+            if orig_w > thumb_width:
+                thumb_height = int((thumb_width / orig_w) * orig_h)
+            else:
+                thumb_width, thumb_height = orig_w, orig_h
+
+            # Convert to sRGB if an ICC profile exists
+            icc_profile = pil_image_raw.info.get('icc_profile')
+            img_converted = pil_image_raw
+            if icc_profile:
+                try:
+                    from PIL import ImageCms
+                    source_profile = ImageCms.ImageCmsProfile(io.BytesIO(icc_profile))
+                    srgb_profile = ImageCms.createProfile('sRGB')
+                    img_converted = ImageCms.profileToProfile(pil_image_raw, source_profile, srgb_profile)
+                except Exception as e:
+                    logger.warning(f"[Task] ICC profile conversion failed for {image_id}: {e}")
+
+            # Ensure RGB
+            if img_converted.mode != 'RGB':
+                img_converted = img_converted.convert('RGB')
+
+            # Resize with Lanczos
+            thumb_img = img_converted.resize((thumb_width, thumb_height), PILImage.Resampling.LANCZOS)
+
+            # Save to buffer
+            thumb_io = io.BytesIO()
+            thumb_img.save(thumb_io, format="JPEG", quality=85)
+            thumb_bytes = thumb_io.getvalue()
+
+            from tasks.sync_storage import sync_save_bytes
+            thumb_key = sync_save_bytes(thumb_bytes, "image/jpeg", f"thumbnail_{image_id}.jpg")
+            
+            image_record.thumbnail_url = thumb_key
+            db.commit()
+            logger.info(f"[Task] Thumbnail generated and uploaded for {image_id}")
+        except Exception as e:
+            logger.warning(f"[Task] Thumbnail generation failed for {image_id}: {e}")
+
+        # Continue with RGB image for ML pipeline
         pil_image = pil_image_raw.convert("RGB")
 
         # ── Get ML models ──────────────────────────────────────
