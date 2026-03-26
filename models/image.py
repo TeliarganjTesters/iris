@@ -96,5 +96,12 @@ class Image(Base):
         cascade="all, delete-orphan"
     )
 
+    # Detected faces (FaceNet)
+    faces: Mapped[List["Face"]] = relationship(
+        "Face",
+        back_populates="image",
+        cascade="all, delete-orphan"
+    )
+
     def __repr__(self) -> str:
         return f"<Image(id={self.id}, filename={self.filename})>"

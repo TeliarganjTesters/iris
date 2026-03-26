@@ -8,6 +8,8 @@ from models.image_exif import ImageExif
 from models.image_embedding import ImageEmbedding
 from models.detected_object import DetectedObject
 from models.extracted_text import ExtractedText
+from models.face import Face
+from models.person import Person
 from models.video import Video
 from models.video_exif import VideoExif
 from models.video_frame import VideoFrame
@@ -24,6 +26,8 @@ __all__ = [
     "ImageEmbedding",
     "DetectedObject",
     "ExtractedText",
+    "Face",
+    "Person",
     "Video",
     "VideoExif",
     "VideoFrame",

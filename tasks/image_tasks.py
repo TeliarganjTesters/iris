@@ -13,7 +13,7 @@ from sqlalchemy import select
 
 from celery_app import celery
 from database import SyncSession
-from models import Image, ImageEmbedding, DetectedObject, ExtractedText, ImageExif
+from models import Image, ImageEmbedding, DetectedObject, ExtractedText, ImageExif, Face, Person
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes
 
@@ -197,6 +197,8 @@ def process_image(self, image_id: str):
         yolo_model = models["yolo"]
         yolo_device = models["yolo_device"]
         ocr_reader = models["ocr"]
+        mtcnn = models["mtcnn"]
+        facenet = models["facenet"]
 
         # ── 1. CLIP Embedding ──────────────────────────────────
         try:
@@ -278,12 +280,134 @@ def process_image(self, image_id: str):
         except Exception as e:
             logger.warning(f"[Task] EasyOCR failed for {image_id}: {e}")
 
+        # ── 4. Face Detection & Grouping (FaceNet) ─────────────
+        face_count_total = 0
+        FACE_MATCH_THRESHOLD = 0.65
+        MIN_FACE_SIZE = 50
+        try:
+            img_width, img_height = pil_image.size
+
+            # MTCNN returns aligned face crops, bounding boxes, and probs
+            boxes, probs = mtcnn.detect(pil_image)
+
+            if boxes is not None and len(boxes) > 0:
+                # Get aligned face crops for embedding
+                aligned_faces = mtcnn(pil_image)
+
+                for i, (box, prob) in enumerate(zip(boxes, probs)):
+                    if prob is None or prob < 0.9:
+                        continue
+
+                    x1, y1, x2, y2 = box
+                    crop_w = x2 - x1
+                    crop_h = y2 - y1
+                    face_pixel_size = int(min(crop_w, crop_h))
+
+                    # Quality gate: skip tiny faces
+                    if face_pixel_size < MIN_FACE_SIZE:
+                        logger.debug(f"[Task] Skipping tiny face {i} ({face_pixel_size}px) in {image_id}")
+                        continue
+
+                    # Compute 512-D embedding
+                    face_tensor = aligned_faces[i].unsqueeze(0).to(device)
+                    with torch.no_grad():
+                        face_embedding = facenet(face_tensor)
+                    face_embedding_np = face_embedding.squeeze().cpu().numpy()
+                    face_embedding_list = face_embedding_np.tolist()
+
+                    # Normalize bounding box to 0-1
+                    norm_x = float(max(x1, 0)) / img_width
+                    norm_y = float(max(y1, 0)) / img_height
+                    norm_w = float(crop_w) / img_width
+                    norm_h = float(crop_h) / img_height
+
+                    # ── Centroid matching ──
+                    # Find the nearest person centroid for this user
+                    owner_id = image_record.user_id
+                    from sqlalchemy import text as sa_text
+
+                    nearest = db.execute(
+                        sa_text(
+                            "SELECT id, centroid_embedding, face_count, "
+                            "       centroid_embedding <=> CAST(:emb AS vector) AS distance "
+                            "FROM persons "
+                            "WHERE user_id = CAST(:uid AS uuid) "
+                            "ORDER BY distance ASC "
+                            "LIMIT 1"
+                        ),
+                        {"emb": str(face_embedding_list), "uid": str(owner_id)},
+                    ).fetchone()
+
+                    assigned_person_id = None
+
+                    if nearest is not None and nearest.distance < FACE_MATCH_THRESHOLD:
+                        # Match found — update existing person centroid
+                        assigned_person_id = nearest.id
+                        old_count = nearest.face_count
+                        old_centroid = np.array(nearest.centroid_embedding)
+                        new_centroid = (
+                            (old_centroid * old_count + face_embedding_np) / (old_count + 1)
+                        )
+                        db.execute(
+                            sa_text(
+                                "UPDATE persons "
+                                "SET centroid_embedding = CAST(:centroid AS vector), "
+                                "    face_count = :cnt, "
+                                "    updated_at = NOW() "
+                                "WHERE id = CAST(:pid AS uuid)"
+                            ),
+                            {
+                                "centroid": str(new_centroid.tolist()),
+                                "cnt": old_count + 1,
+                                "pid": str(assigned_person_id),
+                            },
+                        )
+                        logger.debug(
+                            f"[Task] Face {i} matched to person {assigned_person_id} "
+                            f"(dist={nearest.distance:.4f})"
+                        )
+                    else:
+                        # No match — create a new person
+                        new_person = Person(
+                            user_id=owner_id,
+                            centroid_embedding=face_embedding_list,
+                            face_count=1,
+                        )
+                        db.add(new_person)
+                        db.flush()  # get the id
+                        assigned_person_id = new_person.id
+                        logger.debug(
+                            f"[Task] Face {i} created new person {assigned_person_id}"
+                        )
+
+                    # Save Face record
+                    face_record = Face(
+                        image_id=image_record.id,
+                        person_id=assigned_person_id,
+                        embedding=face_embedding_list,
+                        bbox_x=norm_x,
+                        bbox_y=norm_y,
+                        bbox_width=norm_w,
+                        bbox_height=norm_h,
+                        confidence=float(prob),
+                        face_size=face_pixel_size,
+                    )
+                    db.add(face_record)
+                    face_count_total += 1
+
+                db.commit()
+            logger.success(
+                f"[Task] FaceNet detected {face_count_total} faces in {image_id}"
+            )
+        except Exception as e:
+            logger.warning(f"[Task] FaceNet failed for {image_id}: {e}")
+
         # ── Mark completed ─────────────────────────────────────
         image_record.processing_status = "completed"
         db.commit()
         logger.success(
             f"[Task] Image processing completed: {image_id} "
-            f"(objects={detected_count}, texts={text_count})"
+            f"(objects={detected_count}, texts={text_count}, faces={face_count_total})"
         )
 
     except Exception as exc:

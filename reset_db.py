@@ -7,6 +7,7 @@ import asyncio
 from database import engine, Base
 from models import (
     MediaFile, Image, ImageEmbedding, DetectedObject, ExtractedText,
+    Face, Person,
     Video, VideoFrame, FrameEmbedding, FrameDetectedObject, FrameExtractedText,
     User
 )

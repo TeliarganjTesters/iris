@@ -42,6 +42,7 @@ class User(Base):
     # Reverse relationships to owned media
     images: Mapped[List["Image"]] = relationship("Image", back_populates="user")
     videos: Mapped[List["Video"]] = relationship("Video", back_populates="user")
+    persons: Mapped[List["Person"]] = relationship("Person", back_populates="user")
 
     __table_args__ = (
         Index("idx_users_username", "username"),

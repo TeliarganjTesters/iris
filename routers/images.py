@@ -227,13 +227,30 @@ async def get_image_details(
         .options(
             selectinload(Image.embedding),
             selectinload(Image.detected_objects),
-            selectinload(Image.extracted_texts)
+            selectinload(Image.extracted_texts),
+            selectinload(Image.faces),
         )
         .where(Image.id == image_uuid, Image.user_id == user_uuid)
     )
     image = result.scalar_one_or_none()
     if not image:
         raise HTTPException(status_code=404, detail="Image not found")
+
+    faces_data = []
+    if image.faces:
+        for f in image.faces:
+            faces_data.append({
+                "face_id": str(f.id),
+                "person_id": str(f.person_id) if f.person_id else None,
+                "bbox": {
+                    "x": f.bbox_x,
+                    "y": f.bbox_y,
+                    "width": f.bbox_width,
+                    "height": f.bbox_height,
+                },
+                "confidence": f.confidence,
+                "face_size": f.face_size,
+            })
 
     return {
         "id": str(image.id),
@@ -255,5 +272,8 @@ async def get_image_details(
         "processing_status": image.processing_status,
         "has_embedding": image.embedding is not None,
         "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0,
-        "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0
+        "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0,
+        "faces_count": len(faces_data),
+        "faces": faces_data,
     }
+
