@@ -148,6 +148,11 @@ def process_image(self, image_id: str):
         try:
             thumb_width = 400
             orig_w, orig_h = pil_image_raw.size
+
+            # Persist image dimensions to the record
+            image_record.width = orig_w
+            image_record.height = orig_h
+
             if orig_w > thumb_width:
                 thumb_height = int((thumb_width / orig_w) * orig_h)
             else:
