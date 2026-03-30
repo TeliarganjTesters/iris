@@ -39,7 +39,7 @@ def get_models() -> dict:
         logger.success("EasyOCR model loaded.")
 
         whisper_compute = "float16" if device == "cuda" else "int8"
-        _models["whisper"] = WhisperModel("large-v3-turbo", device=device, compute_type=whisper_compute)
+        _models["whisper"] = WhisperModel("small", device=device, compute_type=whisper_compute)
         logger.success("Whisper model loaded.")
 
         _models["device"] = device
