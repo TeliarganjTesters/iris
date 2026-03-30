@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import String, DateTime, Float, ForeignKey
+from sqlalchemy import String, DateTime, Float, ForeignKey, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,6 +17,9 @@ class VideoExif(Base):
     Stores EXIF/metadata for uploaded videos.
     """
     __tablename__ = "video_exif"
+    __table_args__ = (
+        Index("idx_video_exif_video_id", "video_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

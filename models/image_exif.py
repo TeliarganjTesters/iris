@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import String, DateTime, Float, ForeignKey, Integer
+from sqlalchemy import String, DateTime, Float, ForeignKey, Integer, Index
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -17,6 +17,9 @@ class ImageExif(Base):
     Stores EXIF metadata for uploaded images.
     """
     __tablename__ = "image_exif"
+    __table_args__ = (
+        Index("idx_image_exif_image_id", "image_id"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

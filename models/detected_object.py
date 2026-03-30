@@ -52,6 +52,7 @@ class DetectedObject(Base):
     # Index for faster queries by class name
     __table_args__ = (
         Index("idx_detected_objects_class_name", "class_name"),
+        Index("idx_detected_objects_image_id", "image_id"),
     )
 
     def __repr__(self) -> str:
