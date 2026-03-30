@@ -47,6 +47,7 @@ class FrameDetectedObject(Base):
 
     __table_args__ = (
         Index("idx_frame_detected_objects_class_name", "class_name"),
+        Index("idx_frame_detected_objects_frame_id", "frame_id"),
     )
 
     def __repr__(self) -> str:
