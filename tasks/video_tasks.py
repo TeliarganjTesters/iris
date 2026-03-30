@@ -220,6 +220,12 @@ def process_video(self, video_id: str):
         fps = cap.get(cv2.CAP_PROP_FPS)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+        # Persist video dimensions to the record
+        video_record.width = width
+        video_record.height = height
+        video_record.fps = fps
+
         frames_to_skip = max(1, int(fps * FRAME_EXTRACTION_INTERVAL)) if fps > 0 else 1
 
         extracted_frame_count = 0  # Unique frames kept after dedup
