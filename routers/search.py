@@ -5,14 +5,14 @@ import uuid
 
 import clip
 import torch
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, HTTPException
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from database import get_db
-from models import Image, Video, FrameDetectedObject, FrameExtractedText
+from models import Image, Video, FrameDetectedObject, FrameExtractedText, ImageEmbedding
 from auth import get_current_user
 from core.scoring import apply_softmax_and_filter
 
@@ -164,6 +164,135 @@ async def search_images(
         "total_results": len(top_results),
         "search_time_ms": round(elapsed * 1000, 1),
         "weights": weights,
+    }
+
+
+@router.get("/search/images/{image_id}/similar")
+async def search_similar_images(
+    image_id: str,
+    limit: int = 20,
+    threshold_pct: float = 0.80,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Reverse image search: find visually similar images using the source image's CLIP embedding.
+    Excludes the original image from the results.
+    We only use the vector 'similarity' score for strict visual/semantic relevance.
+    """
+    search_start = time.perf_counter()
+    logger.info(f"Similar image search for source image_id: '{image_id}'")
+
+    try:
+        source_uuid = uuid.UUID(image_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid image ID format")
+
+    user_uuid = uuid.UUID(current_user["sub"])
+
+    # 1. Fetch the source image's embedding
+    result = await db.execute(
+        select(ImageEmbedding)
+        .join(Image)
+        .where(Image.id == source_uuid, Image.user_id == user_uuid)
+    )
+    embedding_record = result.scalar_one_or_none()
+    
+    if not embedding_record:
+        raise HTTPException(
+            status_code=404, 
+            detail="Source image not found, or it lacks a computed CLIP embedding."
+        )
+
+    # 2. Extract the vector as a Python list
+    embedding_raw = embedding_record.embedding
+    embedding_list = embedding_raw.tolist() if hasattr(embedding_raw, 'tolist') else list(embedding_raw)
+
+    # 3. Use pgvector to find nearest neighbors
+    # We fetch extra results to ensure we have enough even after excluding the source image
+    vector_search_limit = max(50, limit * 2)
+    rpc = text("""
+        SELECT image_id, image_filename, image_url, similarity
+        FROM match_images(
+            CAST(:embedding AS vector), :threshold, :match_limit, :user_id
+        )
+    """)
+    pg_result = await db.execute(rpc, {
+        "embedding": str(embedding_list),
+        "threshold": 0.1,
+        "match_limit": vector_search_limit,
+        "user_id": user_uuid,
+    })
+    vector_matches = pg_result.mappings().all()
+
+    # Filter out the source image itself
+    filtered_matches = [row for row in vector_matches if row["image_id"] != source_uuid]
+
+    if not filtered_matches:
+        elapsed = time.perf_counter() - search_start
+        return {
+            "source_image_id": image_id,
+            "results": [],
+            "total_results": 0,
+            "search_time_ms": round(elapsed * 1000, 1)
+        }
+
+    # 4. Fetch the Image entities to construct the response
+    top_image_ids = [row["image_id"] for row in filtered_matches]
+    clip_scores = {row["image_id"]: row["similarity"] for row in filtered_matches}
+
+    images_result = await db.execute(
+        select(Image)
+        .where(Image.id.in_(top_image_ids))
+    )
+    images = images_result.scalars().all()
+
+    # 5. Build standard search score structures with only CLIP scores
+    image_scores = []
+    for image in images:
+        clip_score = clip_scores.get(image.id, 0.0)
+        # For pure similarity search, final score = clip score
+        scores = {'clip': clip_score, 'object': 0.0, 'text': 0.0, 'final': clip_score}
+        image_scores.append({
+            'image': image, 
+            'scores': scores,
+            'matched_objects': [], 
+            'matched_texts': []
+        })
+
+    image_scores.sort(key=lambda x: x['scores']['final'], reverse=True)
+    image_scores = apply_softmax_and_filter(image_scores, 'final', threshold_pct)
+    top_results = image_scores[:limit]
+
+    elapsed = time.perf_counter() - search_start
+    logger.success(f"Similar image search finished in {elapsed*1000:.1f}ms — {len(top_results)} results")
+
+    # 6. Format identical to standard search output, focusing entirely on pure visual similarity
+    return {
+        "source_image_id": image_id,
+        "results": [
+            {
+                "image_id": str(item['image'].id),
+                "media_url": (
+                    f"/media/{item['image'].media_file_id}" if item['image'].media_file_id
+                    else f"/media/{item['image'].storage_url}" if item['image'].storage_url else None
+                ),
+                "original_filename": item['image'].original_filename,
+                "scores": {
+                    "clip": round(item['scores']['clip'], 4),
+                    "object": 0.0,
+                    "text": 0.0,
+                    "final": round(item['scores']['final'], 4),
+                    "relevance_score": item['scores'].get('relevance_score', 0.0),
+                    "relevance_pct": item['scores'].get('relevance_pct', 0.0),
+                },
+                "matched_objects": [],
+                "matched_texts": [],
+            }
+            for item in top_results
+        ],
+        "total_results": len(top_results),
+        "search_time_ms": round(elapsed * 1000, 1),
     }
 
 
