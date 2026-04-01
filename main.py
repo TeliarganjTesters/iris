@@ -1,7 +1,7 @@
 from fastapi import FastAPI
 
 from core.lifespan import lifespan
-from routers import auth, general, media, images, videos, search, feed
+from routers import auth, general, media, images, videos, search, feed, memories
 
 app = FastAPI(
     title="Iris API",
@@ -18,3 +18,4 @@ app.include_router(videos.router)
 app.include_router(search.router)
 
 app.include_router(feed.router)
+app.include_router(memories.router)
