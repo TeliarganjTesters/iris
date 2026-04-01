@@ -1,7 +1,9 @@
 """
 Celery task for background image ML processing.
-Runs CLIP, YOLOv8, and EasyOCR on an uploaded image and writes results to DB.
+Runs CLIP, YOLOv8, EasyOCR, and EfficientNet on an uploaded image
+and writes results to DB.
 """
+import hashlib
 import io
 import uuid
 
@@ -13,7 +15,10 @@ from sqlalchemy import select
 
 from celery_app import celery
 from database import SyncSession
-from models import Image, ImageEmbedding, DetectedObject, ExtractedText, ImageExif
+from models import (
+    Image, ImageEmbedding, DetectedObject, ExtractedText, ImageExif,
+    DuplicateEmbedding,
+)
 from tasks.ml_models import get_models
 from tasks.sync_storage import get_media_bytes
 
@@ -53,6 +58,16 @@ def process_image(self, image_id: str):
             raise ValueError(f"Media file not found for image {image_id}")
 
         content, _ = media_result
+
+        # ── SHA-256 Hash (for exact duplicate detection) ───────
+        try:
+            sha256_hash = hashlib.sha256(content).hexdigest()
+            image_record.sha256_hash = sha256_hash
+            db.commit()
+            logger.info(f"[Task] SHA-256 computed for {image_id}: {sha256_hash[:16]}…")
+        except Exception as e:
+            logger.warning(f"[Task] SHA-256 failed for {image_id}: {e}")
+
         pil_image_raw = PILImage.open(io.BytesIO(content))
 
         # ── EXIF Extraction ────────────────────────────────────
@@ -282,6 +297,28 @@ def process_image(self, image_id: str):
             logger.success(f"[Task] EasyOCR found {text_count} text regions in {image_id}")
         except Exception as e:
             logger.warning(f"[Task] EasyOCR failed for {image_id}: {e}")
+
+        # ── 4. EfficientNet-B0 Embedding (for duplicate detection) ─
+        try:
+            eff_model = models["efficientnet"]
+            eff_preprocess = models["efficientnet_preprocess"]
+
+            eff_tensor = eff_preprocess(pil_image).unsqueeze(0).to(device)
+            with torch.no_grad():
+                eff_feat = eff_model(eff_tensor)
+                eff_feat = eff_feat / eff_feat.norm(p=2, dim=-1, keepdim=True)
+            eff_embedding_list = eff_feat.squeeze().cpu().numpy().tolist()
+
+            dup_embedding = DuplicateEmbedding(
+                image_id=image_record.id,
+                embedding=eff_embedding_list,
+                model_name="EfficientNet-B0",
+            )
+            db.add(dup_embedding)
+            db.commit()
+            logger.success(f"[Task] EfficientNet embedding saved for {image_id}")
+        except Exception as e:
+            logger.warning(f"[Task] EfficientNet failed for {image_id}: {e}")
 
         # ── Mark completed ─────────────────────────────────────
         image_record.processing_status = "completed"
