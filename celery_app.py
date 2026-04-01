@@ -15,7 +15,7 @@ REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 celery = Celery(
     "iris",
     broker=REDIS_URL,
-    include=["tasks.image_tasks", "tasks.video_tasks"],
+    include=["tasks.image_tasks", "tasks.video_tasks", "tasks.memory_tasks"],
 )
 
 celery.conf.update(

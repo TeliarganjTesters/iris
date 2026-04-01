@@ -16,6 +16,8 @@ from models.frame_detected_object import FrameDetectedObject
 from models.frame_extracted_text import FrameExtractedText
 from models.video_transcript import VideoTranscript
 from models.user import User
+from models.memory import Memory
+from models.memory_item import MemoryItem
 
 __all__ = [
     "MediaFile",
@@ -32,4 +34,6 @@ __all__ = [
     "FrameExtractedText",
     "VideoTranscript",
     "User",
+    "Memory",
+    "MemoryItem",
 ]
