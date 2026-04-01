@@ -6,6 +6,7 @@ from models.media_file import MediaFile
 from models.image import Image
 from models.image_exif import ImageExif
 from models.image_embedding import ImageEmbedding
+from models.duplicate_embedding import DuplicateEmbedding
 from models.detected_object import DetectedObject
 from models.extracted_text import ExtractedText
 from models.video import Video
@@ -24,6 +25,7 @@ __all__ = [
     "Image",
     "ImageExif",
     "ImageEmbedding",
+    "DuplicateEmbedding",
     "DetectedObject",
     "ExtractedText",
     "Video",
@@ -37,3 +39,4 @@ __all__ = [
     "Memory",
     "MemoryItem",
 ]
+

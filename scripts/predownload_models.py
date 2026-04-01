@@ -10,7 +10,7 @@ from tasks.ml_models import get_models
 def main():
     logger.info("Starting offline pre-download of all ML models...")
     try:
-        # This will fetch CLIP, YOLO, EasyOCR, and Faster-Whisper.
+        # This will fetch CLIP, YOLO, EasyOCR, Faster-Whisper, and EfficientNet-B0.
         # It triggers the internal torchvision/huggingface downloading
         # mechanics if the models aren't present in their respective caches.
         get_models()

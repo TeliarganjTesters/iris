@@ -50,6 +50,11 @@ class Image(Base):
     width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
+    # SHA-256 hash for exact duplicate detection (computed during upload processing)
+    sha256_hash: Mapped[Optional[str]] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+
     # Processing status: 'pending', 'processing', 'completed', 'failed'
     processing_status: Mapped[str] = mapped_column(String(50), default="pending")
 
@@ -99,5 +104,14 @@ class Image(Base):
         cascade="all, delete-orphan"
     )
 
+    # EfficientNet embedding for duplicate detection
+    duplicate_embedding: Mapped[Optional["DuplicateEmbedding"]] = relationship(
+        "DuplicateEmbedding",
+        back_populates="image",
+        uselist=False,
+        cascade="all, delete-orphan"
+    )
+
     def __repr__(self) -> str:
         return f"<Image(id={self.id}, filename={self.filename})>"
+
