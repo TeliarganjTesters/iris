@@ -28,6 +28,9 @@ async def lifespan(app: FastAPI):
     app.state.device = device
     logger.success(f"CLIP model loaded successfully on {device}!")
 
+    from core.semantic import init_semantic_model
+    init_semantic_model(app.state)
+
     yield
 
     # Shutdown: cleanup
@@ -36,3 +39,7 @@ async def lifespan(app: FastAPI):
         del app.state.clip_model
         del app.state.clip_preprocess
         logger.info("CLIP model unloaded.")
+    if hasattr(app.state, 'semantic_model'):
+        del app.state.semantic_model
+        del app.state.semantic_matrix
+        logger.info("Semantic Bridge models unloaded.")

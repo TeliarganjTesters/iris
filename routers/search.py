@@ -73,8 +73,13 @@ async def search_images(
     search_start = time.perf_counter()
     logger.info(f"Search query: '{query}'")
 
+    from core.semantic import get_semantic_classes
+    
     query_tokens = set(query.lower().split())
     query_tokens = {token for token in query_tokens if token not in en_stopwords}
+    
+    semantic_classes = get_semantic_classes(" ".join(query_tokens), request)
+    query_tokens.update(semantic_classes)
     user_uuid = uuid.UUID(current_user["sub"])
     weights = {"clip": clip_weight, "object": object_weight, "text": text_weight}
     embedding_list = _encode_query(query, request)
@@ -329,8 +334,13 @@ async def search_videos(
     search_start = time.perf_counter()
     logger.info(f"Video search query: '{query}'")
 
+    from core.semantic import get_semantic_classes
+    
     query_tokens = set(query.lower().split())
     query_tokens = {token for token in query_tokens if token not in en_stopwords}
+
+    semantic_classes = get_semantic_classes(" ".join(query_tokens), request)
+    query_tokens.update(semantic_classes)
     user_uuid = uuid.UUID(current_user["sub"])
     weights = {"clip": clip_weight, "object": object_weight, "text": text_weight}
     embedding_list = _encode_query(query, request)
