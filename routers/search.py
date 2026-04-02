@@ -10,6 +10,10 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
+import warnings
+with warnings.catch_warnings():
+    warnings.filterwarnings("ignore", message="pkg_resources is deprecated as an API.*")
+    from stopwordsiso import stopwords
 
 from database import get_db
 from models import Image, Video, FrameDetectedObject, FrameExtractedText, ImageEmbedding
@@ -17,6 +21,7 @@ from auth import get_current_user
 from core.scoring import apply_softmax_and_filter
 
 router = APIRouter(tags=["search"])
+en_stopwords = stopwords("en")
 
 
 def _encode_query(query: str, request: Request) -> list:
@@ -69,6 +74,7 @@ async def search_images(
     logger.info(f"Search query: '{query}'")
 
     query_tokens = set(query.lower().split())
+    query_tokens = {token for token in query_tokens if token not in en_stopwords}
     user_uuid = uuid.UUID(current_user["sub"])
     weights = {"clip": clip_weight, "object": object_weight, "text": text_weight}
     embedding_list = _encode_query(query, request)
@@ -324,6 +330,7 @@ async def search_videos(
     logger.info(f"Video search query: '{query}'")
 
     query_tokens = set(query.lower().split())
+    query_tokens = {token for token in query_tokens if token not in en_stopwords}
     user_uuid = uuid.UUID(current_user["sub"])
     weights = {"clip": clip_weight, "object": object_weight, "text": text_weight}
     embedding_list = _encode_query(query, request)
