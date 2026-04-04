@@ -1,12 +1,13 @@
-"""Video endpoints: upload, list, detail, frames, and frame image."""
+"""Video endpoints: upload, list, detail, frames, frame image, and delete."""
 
 import os
 import uuid
 import tempfile
+from typing import List
 from pathlib import Path
 
 import cv2
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from fastapi.responses import Response
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from database import get_db
-from models import Video, VideoFrame
+from models import MediaFile, Video, VideoFrame
 from auth import get_current_user
 from storage import B2Storage
 from tasks.video_tasks import process_video
@@ -332,3 +333,148 @@ async def get_frame_image(
         raise HTTPException(status_code=404, detail="Frame not found")
 
     return Response(content=frame.frame_data, media_type="image/jpeg")
+
+
+async def _delete_video_b2_objects(video: Video, frames: list[VideoFrame]) -> list[str]:
+    """
+    Delete all B2 objects associated with a video:
+    main file, thumbnail, and all frame images.
+    Returns a list of keys that failed to delete.
+    """
+    storage = B2Storage()
+    failed_keys: list[str] = []
+
+    # Collect all B2 keys
+    keys_to_delete: list[str] = []
+    if video.storage_url:
+        keys_to_delete.append(video.storage_url)
+    if video.thumbnail_url:
+        keys_to_delete.append(video.thumbnail_url)
+    for frame in frames:
+        if frame.storage_key:
+            keys_to_delete.append(frame.storage_key)
+
+    for key in keys_to_delete:
+        try:
+            deleted = await storage.delete(key)
+            if deleted:
+                logger.info(f"Successfully deleted B2 object: {key}")
+            else:
+                logger.warning(f"B2 key not found during deletion: {key}")
+        except Exception as e:
+            logger.error(f"Failed to delete B2 key {key}: {e}")
+            failed_keys.append(key)
+
+    return failed_keys
+
+
+@router.delete("/videos/{video_id}", status_code=204)
+async def delete_video(
+    video_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Delete a video by its Postgres UUID.
+
+    Removes the video file, thumbnail, and all frame images from B2,
+    then cascades through Postgres to clean up: frames (and their
+    embeddings, detected objects, extracted texts), transcripts, EXIF,
+    and any memory-item references.
+    """
+    try:
+        video_uuid = uuid.UUID(video_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid video ID format")
+
+    user_uuid = uuid.UUID(current_user["sub"])
+    result = await db.execute(
+        select(Video)
+        .options(selectinload(Video.frames))
+        .where(Video.id == video_uuid, Video.user_id == user_uuid)
+    )
+    video = result.scalar_one_or_none()
+    if not video:
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    # 1. Delete B2 objects (best-effort)
+    failed = await _delete_video_b2_objects(video, video.frames)
+    if failed:
+        logger.warning(f"Some B2 keys failed to delete for video {video_id}: {failed}")
+
+    # 2. Clean up MediaFile row if it exists
+    if video.media_file_id:
+        mf_result = await db.execute(
+            select(MediaFile).where(MediaFile.id == video.media_file_id)
+        )
+        media_file = mf_result.scalar_one_or_none()
+        if media_file:
+            await db.delete(media_file)
+
+    # 3. Delete the Video row (cascades to all child tables)
+    await db.delete(video)
+    await db.commit()
+
+    logger.info(f"Successfully deleted video {video_id} from Postgres (all related data cascaded)")
+    return None
+
+
+@router.delete("/videos/bulk", status_code=200)
+async def delete_videos_bulk(
+    video_ids: List[str] = Body(..., embed=True),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Bulk-delete videos by Postgres UUIDs.
+
+    Request body: `{"video_ids": ["uuid1", "uuid2", ...]}`
+
+    Returns a summary of successes and failures.
+    """
+    user_uuid = uuid.UUID(current_user["sub"])
+    results: list[dict] = []
+
+    for raw_id in video_ids:
+        try:
+            video_uuid = uuid.UUID(raw_id)
+        except ValueError:
+            results.append({"id": raw_id, "status": "error", "detail": "Invalid UUID"})
+            continue
+
+        result = await db.execute(
+            select(Video)
+            .options(selectinload(Video.frames))
+            .where(Video.id == video_uuid, Video.user_id == user_uuid)
+        )
+        video = result.scalar_one_or_none()
+        if not video:
+            results.append({"id": raw_id, "status": "error", "detail": "Not found"})
+            continue
+
+        # B2 cleanup (best-effort)
+        failed = await _delete_video_b2_objects(video, video.frames)
+        if failed:
+            logger.warning(f"B2 partial failure for video {raw_id}: {failed}")
+
+        # MediaFile cleanup
+        if video.media_file_id:
+            mf_result = await db.execute(
+                select(MediaFile).where(MediaFile.id == video.media_file_id)
+            )
+            media_file = mf_result.scalar_one_or_none()
+            if media_file:
+                await db.delete(media_file)
+
+        await db.delete(video)
+        results.append({"id": raw_id, "status": "deleted"})
+
+    await db.commit()
+    for r in results:
+        if r["status"] == "deleted":
+            logger.info(f"Successfully deleted video {r['id']} from Postgres (all related data cascaded)")
+
+    deleted_count = sum(1 for r in results if r["status"] == "deleted")
+    logger.info(f"Bulk-deleted {deleted_count}/{len(video_ids)} videos")
+
+    return {"deleted": deleted_count, "total": len(video_ids), "results": results}

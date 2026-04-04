@@ -1,17 +1,17 @@
-"""Image endpoints: upload, list, and detail."""
+"""Image endpoints: upload, list, detail, and delete."""
 
 import uuid
 from typing import List
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Body, Depends, File, HTTPException, UploadFile
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from database import get_db
-from models import Image
+from models import Image, MediaFile
 from auth import get_current_user
 from storage import B2Storage
 from tasks.image_tasks import process_image
@@ -257,3 +257,134 @@ async def get_image_details(
         "detected_objects_count": len(image.detected_objects) if image.detected_objects else 0,
         "extracted_texts_count": len(image.extracted_texts) if image.extracted_texts else 0
     }
+
+
+async def _delete_image_b2_objects(image: Image) -> list[str]:
+    """
+    Delete all B2 objects associated with an image (main file + thumbnail).
+    Returns a list of keys that failed to delete.
+    """
+    storage = B2Storage()
+    failed_keys: list[str] = []
+
+    for key in (image.storage_url, image.thumbnail_url):
+        if not key:
+            continue
+        try:
+            deleted = await storage.delete(key)
+            if deleted:
+                logger.info(f"Successfully deleted B2 object: {key}")
+            else:
+                logger.warning(f"B2 key not found during deletion: {key}")
+        except Exception as e:
+            logger.error(f"Failed to delete B2 key {key}: {e}")
+            failed_keys.append(key)
+
+    return failed_keys
+
+
+@router.delete("/images/{image_id}", status_code=204)
+async def delete_image(
+    image_id: str,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Delete an image by its Postgres UUID.
+
+    Removes the file (and thumbnail) from B2, then cascades through Postgres
+    to clean up: embedding, detected objects, extracted texts, EXIF,
+    duplicate embedding, and any memory-item references.
+    """
+    try:
+        image_uuid = uuid.UUID(image_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid image ID format")
+
+    user_uuid = uuid.UUID(current_user["sub"])
+    result = await db.execute(
+        select(Image).where(Image.id == image_uuid, Image.user_id == user_uuid)
+    )
+    image = result.scalar_one_or_none()
+    if not image:
+        raise HTTPException(status_code=404, detail="Image not found")
+
+    # 1. Delete B2 objects (best-effort)
+    failed = await _delete_image_b2_objects(image)
+    if failed:
+        logger.warning(f"Some B2 keys failed to delete for image {image_id}: {failed}")
+
+    # 2. Clean up MediaFile row if it exists
+    if image.media_file_id:
+        mf_result = await db.execute(
+            select(MediaFile).where(MediaFile.id == image.media_file_id)
+        )
+        media_file = mf_result.scalar_one_or_none()
+        if media_file:
+            await db.delete(media_file)
+
+    # 3. Delete the Image row (cascades to all child tables)
+    await db.delete(image)
+    await db.commit()
+
+    logger.info(f"Successfully deleted image {image_id} from Postgres (all related data cascaded)")
+    return None
+
+
+@router.delete("/images/bulk", status_code=200)
+async def delete_images_bulk(
+    image_ids: List[str] = Body(..., embed=True),
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Bulk-delete images by Postgres UUIDs.
+
+    Request body: `{"image_ids": ["uuid1", "uuid2", ...]}`
+
+    Returns a summary of successes and failures.
+    """
+    user_uuid = uuid.UUID(current_user["sub"])
+    results: list[dict] = []
+
+    for raw_id in image_ids:
+        try:
+            image_uuid = uuid.UUID(raw_id)
+        except ValueError:
+            results.append({"id": raw_id, "status": "error", "detail": "Invalid UUID"})
+            continue
+
+        result = await db.execute(
+            select(Image).where(Image.id == image_uuid, Image.user_id == user_uuid)
+        )
+        image = result.scalar_one_or_none()
+        if not image:
+            results.append({"id": raw_id, "status": "error", "detail": "Not found"})
+            continue
+
+        # B2 cleanup (best-effort)
+        failed = await _delete_image_b2_objects(image)
+        if failed:
+            logger.warning(f"B2 partial failure for image {raw_id}: {failed}")
+
+        # MediaFile cleanup
+        if image.media_file_id:
+            mf_result = await db.execute(
+                select(MediaFile).where(MediaFile.id == image.media_file_id)
+            )
+            media_file = mf_result.scalar_one_or_none()
+            if media_file:
+                await db.delete(media_file)
+
+        await db.delete(image)
+        results.append({"id": raw_id, "status": "deleted"})
+
+    await db.commit()
+    for r in results:
+        if r["status"] == "deleted":
+            logger.info(f"Successfully deleted image {r['id']} from Postgres (all related data cascaded)")
+
+    deleted_count = sum(1 for r in results if r["status"] == "deleted")
+    logger.info(f"Bulk-deleted {deleted_count}/{len(image_ids)} images")
+
+    return {"deleted": deleted_count, "total": len(image_ids), "results": results}

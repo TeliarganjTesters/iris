@@ -8,7 +8,6 @@ from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from auth import get_current_user
 from storage import DatabaseStorage, B2Storage
 
 router = APIRouter(tags=["media"])
@@ -49,16 +48,3 @@ async def get_media(media_id: str, db: AsyncSession = Depends(get_db)):
         logger.error(f"Error fetching media URL: {e}")
         raise HTTPException(status_code=500, detail="Storage backend error")
 
-
-@router.delete("/media/{media_id:path}")
-async def delete_media(
-    media_id: str,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(get_current_user)
-):
-    """Delete a media file by ID or B2 path."""
-    storage = DatabaseStorage(db) if _parse_media_id(media_id) else B2Storage()
-    deleted = await storage.delete(media_id)
-    if not deleted:
-        raise HTTPException(status_code=404, detail="Media file not found")
-    return {"message": "Media file deleted successfully", "id": media_id}
