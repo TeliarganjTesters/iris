@@ -30,7 +30,43 @@ async def reset_database():
         # Re-enable pgvector extension (dropped with schema)
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector;"))
         await conn.run_sync(Base.metadata.create_all)
-    print("Tables created successfully!")
+
+        # Recreate the match_images function (lost when schema is dropped)
+        await conn.execute(text("""
+            create or replace function match_images (
+              query_embedding vector(512),
+              match_threshold float,
+              match_count int,
+              p_user_id uuid
+            )
+            returns table (
+              id uuid,
+              image_id uuid,
+              image_filename varchar,
+              image_url text,
+              similarity float
+            )
+            language plpgsql
+            stable
+            as $$
+            begin
+              return query
+              select
+                e.id,
+                e.image_id,
+                i.filename as image_filename,
+                i.storage_url::text as image_url,
+                (1 - (e.embedding <=> query_embedding))::float as similarity
+              from image_embeddings e
+              join images i on e.image_id = i.id
+              where i.user_id = p_user_id
+                and (e.embedding <=> query_embedding) < (1 - match_threshold)
+              order by e.embedding <=> query_embedding
+              limit match_count;
+            end;
+            $$;
+        """))
+    print("Tables and functions created successfully!")
 
     await engine.dispose()
 
