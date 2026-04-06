@@ -32,3 +32,4 @@ git+https://github.com/openai/CLIP.git
 faster-whisper
 stopwordsiso>=0.6.1
 sentence-transformers>=2.0.0
+setuptools>=68.0.0,<81
