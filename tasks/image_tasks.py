@@ -81,7 +81,18 @@ def process_image(self, image_id: str):
                     if isinstance(v, list): return [_sanitize(i) for i in v]
                     if isinstance(v, tuple): return tuple(_sanitize(i) for i in v)
                     if isinstance(v, dict): return {k: _sanitize(val) for k, val in v.items()}
-                    return v
+                    # Convert IFDRational / Rational-like objects to plain numbers
+                    if isinstance(v, (int, float, bool)):
+                        return v
+                    # Try numeric conversion for IFDRational and similar types
+                    try:
+                        fv = float(v)
+                        if fv == int(fv):
+                            return int(fv)
+                        return fv
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        pass
+                    return str(v)
                 
                 exif_data = {}
                 gps_lat = None
@@ -110,7 +121,16 @@ def process_image(self, image_id: str):
                     exif_data['GPSInfo'] = gps_data
                     
                     if 'GPSLatitude' in gps_data and 'GPSLongitude' in gps_data:
-                        def _conv(v): return float(v[0]) + float(v[1])/60.0 + float(v[2])/3600.0
+                        def _safe_rational_float(v):
+                            """Convert an IFDRational or numeric to float, returning 0.0 on 0/0."""
+                            try:
+                                return float(v)
+                            except ZeroDivisionError:
+                                return 0.0
+
+                        def _conv(v):
+                            return _safe_rational_float(v[0]) + _safe_rational_float(v[1]) / 60.0 + _safe_rational_float(v[2]) / 3600.0
+
                         try:
                             lat = _conv(gps_data['GPSLatitude'])
                             if gps_data.get('GPSLatitudeRef', 'N') != 'N': lat = -lat
@@ -157,6 +177,7 @@ def process_image(self, image_id: str):
                 db.commit()
                 logger.info(f"[Task] EXIF saved for image {image_id}")
         except Exception as e:
+            db.rollback()
             logger.warning(f"[Task] EXIF extraction failed for {image_id}: {e}")
 
         # ── Thumbnail Generation ───────────────────────────────
