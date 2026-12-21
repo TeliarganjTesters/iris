@@ -5,6 +5,7 @@ Uses async SQLAlchemy with asyncpg driver for PostgreSQL.
 import os
 from dotenv import load_dotenv
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
@@ -16,8 +17,10 @@ _CONN_STR = os.getenv("CONN_STR", "")
 if not _CONN_STR:
     raise ValueError("CONN_STR environment variable is not set")
 
+_base_url = make_url(_CONN_STR)
+
 # --- Async engine (for FastAPI) ---
-DATABASE_URL = _CONN_STR.replace("postgresql://", "postgresql+asyncpg://")
+DATABASE_URL = _base_url.set(drivername="postgresql+asyncpg").render_as_string(hide_password=False)
 
 engine = create_async_engine(
     DATABASE_URL,
@@ -33,8 +36,10 @@ async_session = async_sessionmaker(
 )
 
 # --- Sync engine (for Celery workers) ---
+SYNC_DATABASE_URL = _base_url.set(drivername="postgresql+psycopg2").render_as_string(hide_password=False)
+
 sync_engine = create_engine(
-    _CONN_STR,
+    SYNC_DATABASE_URL,
     echo=False,
     pool_size=5,
     max_overflow=10
