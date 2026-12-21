@@ -27,7 +27,7 @@ flower>=2.0.0
 honcho>=1.1.0
 # Automatically installs compatible boto3 and botocore via aiobotocore[boto3]
 aioboto3>=13.0.0
-git+https://github.com/openai/CLIP.git
+open-clip-torch>=2.24.0
 faster-whisper
 stopwordsiso>=0.6.1
 sentence-transformers>=2.0.0

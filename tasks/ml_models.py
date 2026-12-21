@@ -5,7 +5,7 @@ worker process and caches them in a module-level dict.
 """
 import torch
 import torch.nn as nn
-import clip
+import open_clip
 from ultralytics import YOLO
 import easyocr
 from torchvision import models as tv_models, transforms
@@ -29,7 +29,10 @@ def get_models() -> dict:
         yolo_device = 0 if device == "cuda" else "cpu"
         logger.info(f"Loading ML models on device '{device}' ...")
 
-        model, preprocess = clip.load("ViT-B/32", device=device)
+        model, _, preprocess = open_clip.create_model_and_transforms(
+            "ViT-B-32-quickgelu", pretrained="openai", device=device
+        )
+        model.eval()
         _models["clip_model"] = model
         _models["clip_preprocess"] = preprocess
         logger.success("CLIP model loaded.")
