@@ -106,3 +106,7 @@ python -m celery -A celery_app flower --port=5555
 Once the FastAPI server is running, interactive API documentation is automatically generated and accessible in your browser:
 - **Swagger UI:** `http://localhost:8000/docs`
 - **ReDoc:** `http://localhost:8000/redoc`
+
+## License
+
+This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
