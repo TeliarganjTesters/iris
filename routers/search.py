@@ -6,7 +6,6 @@ import time
 import uuid
 from typing import Optional
 
-import clip
 import torch
 from fastapi import APIRouter, Depends, Query, Request, HTTPException
 from loguru import logger
@@ -30,8 +29,9 @@ en_stopwords = stopwords("en")
 def _encode_query(query: str, request: Request) -> list:
     """Encode a text query with CLIP; returns embedding as a Python list."""
     clip_model = request.app.state.clip_model
+    tokenizer = request.app.state.clip_tokenizer
     device = request.app.state.device
-    query_text = clip.tokenize([query]).to(device)
+    query_text = tokenizer([query]).to(device)
     with torch.no_grad():
         emb = clip_model.encode_text(query_text)
         emb = emb / emb.norm(dim=-1, keepdim=True)

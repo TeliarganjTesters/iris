@@ -1,9 +1,13 @@
-import os
 import sys
+from pathlib import Path
+from dotenv import load_dotenv
 from loguru import logger
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+
 # Ensure we can import the 'tasks' module from the project root
-sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.append(str(PROJECT_ROOT))
 
 from tasks.ml_models import get_models
 
